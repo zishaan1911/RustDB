@@ -179,7 +179,7 @@ mod tests {
     #[test]
     fn verify_accepts_exactly_four_bytes() {
         // if record payload is empty: the framed form is just the 4-byte
-CRC of an empty slice.
+        // CRC of an empty slice.
         let framed = frame(b"");
         assert_eq!(framed.len(), WAL_CHECKSUM_LEN);
         assert!(verify(&framed).is_ok());
@@ -206,7 +206,7 @@ CRC of an empty slice.
         let part_a = b"WAL header bytes";
         let part_b = b"WAL body bytes";
 
-        let single = compute_raw(&[part_a, part_b].concat());
+        let single = compute_raw(&[&part_a[..], &part_b[..]].concat());
 
         let mut h = Hasher::new();
         update_hasher(&mut h, part_a);
