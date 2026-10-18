@@ -15,11 +15,29 @@ impl TupleHeader {
     /// Read the header from the first 16 bytes of `tuple`. Panics if shorter (callers only
     /// pass tuples produced by `HeapFile`, which always carry a header).
     pub fn read(tuple: &[u8]) -> TupleHeader {
-        todo!()
+        TupleHeader {
+            xmin: u64::from_le_bytes(tuple[0..8].try_into().unwrap()),
+            xmax: u64::from_le_bytes(tuple[8..16].try_into().unwrap()),
+        }
     }
 
     /// Write the header into the first 16 bytes of `tuple`.
     pub fn write(&self, tuple: &mut [u8]) {
-        todo!()
+        tuple[0..8].copy_from_slice(&self.xmin.to_le_bytes());
+        tuple[8..16].copy_from_slice(&self.xmax.to_le_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip() {
+        let h = TupleHeader { xmin: 7, xmax: u64::MAX };
+        let mut buf = [0u8; 20];
+        h.write(&mut buf);
+        assert_eq!(TupleHeader::read(&buf), h);
+        assert_eq!(&buf[16..], &[0; 4]);
     }
 }
