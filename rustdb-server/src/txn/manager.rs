@@ -34,37 +34,97 @@ pub struct TxnManager {
 impl TxnManager {
     /// Fresh database: the first transaction gets id 1.
     pub fn new() -> TxnManager {
-        todo!()
+        TxnManager {
+            next: 1,
+            active: HashSet::new(),
+            committed: HashSet::new(),
+        }
     }
 
     /// After crash recovery: `max_seen` is the largest id found in the WAL (0 if none),
     /// `committed` the ids with a Commit record. Nothing is active.
     /// shortcut: committed ids are kept in memory forever; add freezing/vacuum when this grows.
     pub fn recover(max_seen: TxnId, committed: HashSet<TxnId>) -> TxnManager {
-        todo!()
+        TxnManager {
+            next: max_seen + 1,
+            active: HashSet::new(),
+            committed,
+        }
     }
 
     /// Start a transaction and take its snapshot.
     pub fn begin(&mut self) -> Snapshot {
-        todo!()
+        let txn = self.next;
+        self.next += 1;
+        let snap = Snapshot {
+            txn,
+            xmax: self.next,
+            active: self.active.clone(),
+        };
+        self.active.insert(txn);
+        snap
     }
 
     pub fn commit(&mut self, txn: TxnId) {
-        todo!()
+        self.active.remove(&txn);
+        self.committed.insert(txn);
     }
 
     pub fn abort(&mut self, txn: TxnId) {
-        todo!()
+        self.active.remove(&txn);
     }
 
     /// Committed if committed; Active if active; otherwise Aborted.
     pub fn status(&self, txn: TxnId) -> TxnStatus {
-        todo!()
+        if self.committed.contains(&txn) {
+            TxnStatus::Committed
+        } else if self.active.contains(&txn) {
+            TxnStatus::Active
+        } else {
+            TxnStatus::Aborted
+        }
     }
 }
 
 impl Default for TxnManager {
     fn default() -> Self {
         TxnManager::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn begin_assigns_ids_and_snapshots() {
+        let mut m = TxnManager::new();
+        let a = m.begin();
+        let b = m.begin();
+        assert_eq!((a.txn, a.xmax), (1, 2));
+        assert_eq!((b.txn, b.xmax), (2, 3));
+        assert!(a.active.is_empty());
+        assert!(b.active.contains(&1) && !b.active.contains(&2));
+    }
+
+    #[test]
+    fn status_transitions() {
+        let mut m = TxnManager::new();
+        let a = m.begin();
+        let b = m.begin();
+        assert_eq!(m.status(a.txn), TxnStatus::Active);
+        m.commit(a.txn);
+        m.abort(b.txn);
+        assert_eq!(m.status(a.txn), TxnStatus::Committed);
+        assert_eq!(m.status(b.txn), TxnStatus::Aborted);
+        assert_eq!(m.status(99), TxnStatus::Aborted);
+    }
+
+    #[test]
+    fn recover_continues_ids() {
+        let mut m = TxnManager::recover(7, [3].into_iter().collect());
+        assert_eq!(m.status(3), TxnStatus::Committed);
+        assert_eq!(m.begin().txn, 8);
+        assert_eq!(TxnManager::recover(0, HashSet::new()).next, 1);
     }
 }
