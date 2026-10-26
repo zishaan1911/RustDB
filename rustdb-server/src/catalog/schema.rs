@@ -32,10 +32,39 @@ impl Schema {
 
     /// Position of the column with this name, compared case-insensitively.
     pub fn index_of(&self, name: &str) -> Option<usize> {
-        todo!()
+        self.columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(name))
     }
 
     pub fn column_names(&self) -> Vec<String> {
-        todo!()
+        self.columns.iter().map(|c| c.name.clone()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn col(name: &str) -> Column {
+        Column {
+            name: name.into(),
+            data_type: DataType::Int,
+            nullable: true,
+        }
+    }
+
+    #[test]
+    fn index_of_is_case_insensitive() {
+        let s = Schema::new(vec![col("id"), col("name")]);
+        assert_eq!(s.index_of("NAME"), Some(1));
+        assert_eq!(s.index_of("id"), Some(0));
+        assert_eq!(s.index_of("x"), None);
+    }
+
+    #[test]
+    fn column_names_in_order() {
+        let s = Schema::new(vec![col("a"), col("b")]);
+        assert_eq!(s.column_names(), vec!["a".to_string(), "b".to_string()]);
     }
 }
