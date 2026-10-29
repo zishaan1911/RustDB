@@ -19,3 +19,20 @@ _New feature_
 Public API: fetch_page, unpin_page, flush_all_pages, new_page, pinned_count.
 FetchResult struct returns success and a data_ptr (uint64_t) that callers should cast to a pointer.
 Internal design: LRU-K(2) eviction history, free-list for free frames, page_table for lookup, and std::shared_mutex for concurrent access. Eviction selection implemented via a priority queue using backward-K distance as the key.
+
+
+_Released on 2026/12/12_
+
+_New feature_
+
+- MVP database end to end: CREATE TABLE / INSERT / SELECT / DELETE over HTTP `POST /query` (rustdb-server/src/api/), JSON results and coded JSON errors.
+- Heap files of slotted pages with a row codec and MVCC tuple headers (rustdb-server/src/storage/heap/).
+- Transaction manager with snapshot isolation and first-writer-wins delete conflicts (rustdb-server/src/txn/).
+- Append-only, CRC-framed WAL with crash recovery: LSN-guarded redo, torn-tail truncation, and torn-page rebuild (rustdb-server/src/wal/, rustdb-server/src/executor/engine.rs).
+- SQL frontend on sqlparser-rs and a Volcano executor with SeqScan, Filter and Projection (rustdb-server/src/sql/, rustdb-server/src/executor/).
+- JSON catalog persisted atomically (rustdb-server/src/catalog/).
+
+_Bug Fixed_
+
+- rustdb-server/src/wal/checksum.rs did not compile (stray comment line, slice concat in a test); it was hidden because the module was never built.
+- disk_manager.rs used `thiserror` and `tempfile` without declaring them.
