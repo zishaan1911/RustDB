@@ -10,9 +10,39 @@ pub enum Statement {
     /// `columns: None` means all columns in schema order. Each row is a list of expressions
     /// (literals or constant expressions; they are evaluated with no input row).
     Insert { table: String, columns: Option<Vec<String>>, rows: Vec<Vec<Expr>> },
-    /// `from: None` for a table-less SELECT such as `SELECT 1 + 1`.
-    Select { from: Option<String>, projection: Vec<SelectItem>, filter: Option<Expr> },
+    Select(Select),
+    /// `SET col = expr, ...`; expressions may reference the row's current values.
+    Update { table: String, assignments: Vec<(String, Expr)>, filter: Option<Expr> },
     Delete { table: String, filter: Option<Expr> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Select {
+    /// `None` for a table-less SELECT such as `SELECT 1 + 1`.
+    pub from: Option<String>,
+    pub projection: Vec<SelectItem>,
+    pub filter: Option<Expr>,
+    pub group_by: Vec<Expr>,
+    /// An integer literal key (`ORDER BY 2`) is a 1-based output column position.
+    pub order_by: Vec<OrderBy>,
+    pub limit: Option<u64>,
+    pub offset: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderBy {
+    pub expr: Expr,
+    pub asc: bool,
+    /// `None` = SQL default: NULLs last when ascending, first when descending.
+    pub nulls_first: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggFunc {
+    Count,
+    Sum,
+    Min,
+    Max,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +63,9 @@ pub enum Expr {
     /// Unary minus.
     Neg(Box<Expr>),
     IsNull { expr: Box<Expr>, negated: bool },
+    /// Aggregate call; `arg: None` only for `COUNT(*)`. Evaluated by the aggregate operator,
+    /// never by `expression::eval`.
+    Aggregate { func: AggFunc, arg: Option<Box<Expr>> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
