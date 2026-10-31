@@ -55,6 +55,9 @@ pub fn eval(expr: &Expr, schema: &Schema, row: &[Value]) -> DbResult<Value> {
                 _ => compare(*op, l, r),
             }
         }
+        Expr::Aggregate { .. } => Err(DbError::Syntax(
+            "aggregate functions are only allowed in the SELECT list".into(),
+        )),
     }
 }
 
@@ -64,10 +67,11 @@ pub fn is_true(v: &Value) -> bool {
 }
 
 /// Output column name for a projected expression with no alias: the column name for
-/// `Expr::Column`, otherwise `"?column?"`.
+/// `Expr::Column`, the function name for an aggregate, otherwise `"?column?"`.
 pub fn display_name(expr: &Expr) -> String {
     match expr {
         Expr::Column(name) => name.clone(),
+        Expr::Aggregate { func, .. } => format!("{func:?}").to_lowercase(),
         _ => "?column?".to_string(),
     }
 }
