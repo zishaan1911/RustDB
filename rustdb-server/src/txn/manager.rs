@@ -28,61 +28,62 @@ pub struct Snapshot {
 pub struct TxnManager {
     next: TxnId,
     active: HashSet<TxnId>,
-    committed: HashSet<TxnId>,
+    /// Ids that ended without committing. Everything else below `next` that is not active
+    /// committed (read-only transactions count as committed: they own no tuples).
+    /// shortcut: aborted ids are kept until a vacuum removes their tuples; none exists yet.
+    aborted: HashSet<TxnId>,
 }
 
 impl TxnManager {
     /// Fresh database: the first transaction gets id 1.
     pub fn new() -> TxnManager {
-        TxnManager {
-            next: 1,
-            active: HashSet::new(),
-            committed: HashSet::new(),
-        }
+        TxnManager::from_checkpoint(1, HashSet::new())
     }
 
-    /// After crash recovery: `max_seen` is the largest id found in the WAL (0 if none),
-    /// `committed` the ids with a Commit record. Nothing is active.
-    /// shortcut: committed ids are kept in memory forever; add freezing/vacuum when this grows.
-    pub fn recover(max_seen: TxnId, committed: HashSet<TxnId>) -> TxnManager {
-        TxnManager {
-            next: max_seen + 1,
-            active: HashSet::new(),
-            committed,
-        }
+    /// Resume from saved state: `next` is the first unassigned id, `aborted` the ids that never
+    /// committed. Nothing is active.
+    pub fn from_checkpoint(next: TxnId, aborted: HashSet<TxnId>) -> TxnManager {
+        TxnManager { next: next.max(1), active: HashSet::new(), aborted }
     }
 
     /// Start a transaction and take its snapshot.
     pub fn begin(&mut self) -> Snapshot {
         let txn = self.next;
         self.next += 1;
-        let snap = Snapshot {
-            txn,
-            xmax: self.next,
-            active: self.active.clone(),
-        };
+        let snap = Snapshot { txn, xmax: self.next, active: self.active.clone() };
         self.active.insert(txn);
         snap
     }
 
     pub fn commit(&mut self, txn: TxnId) {
         self.active.remove(&txn);
-        self.committed.insert(txn);
     }
 
     pub fn abort(&mut self, txn: TxnId) {
         self.active.remove(&txn);
+        self.aborted.insert(txn);
     }
 
-    /// Committed if committed; Active if active; otherwise Aborted.
     pub fn status(&self, txn: TxnId) -> TxnStatus {
-        if self.committed.contains(&txn) {
-            TxnStatus::Committed
-        } else if self.active.contains(&txn) {
+        if self.active.contains(&txn) {
             TxnStatus::Active
-        } else {
+        } else if self.aborted.contains(&txn) || txn >= self.next {
             TxnStatus::Aborted
+        } else {
+            TxnStatus::Committed
         }
+    }
+
+    pub fn next_id(&self) -> TxnId {
+        self.next
+    }
+
+    pub fn aborted(&self) -> &HashSet<TxnId> {
+        &self.aborted
+    }
+
+    pub fn has_active(&self) -> bool {
+        !self.active.is_empty()
     }
 }
 
@@ -121,10 +122,12 @@ mod tests {
     }
 
     #[test]
-    fn recover_continues_ids() {
-        let mut m = TxnManager::recover(7, [3].into_iter().collect());
-        assert_eq!(m.status(3), TxnStatus::Committed);
+    fn from_checkpoint_continues_ids_and_keeps_aborted() {
+        let mut m = TxnManager::from_checkpoint(8, [3].into_iter().collect());
+        assert_eq!(m.status(3), TxnStatus::Aborted);
+        assert_eq!(m.status(4), TxnStatus::Committed);
         assert_eq!(m.begin().txn, 8);
-        assert_eq!(TxnManager::recover(0, HashSet::new()).next, 1);
+        assert!(m.has_active());
+        assert_eq!(TxnManager::from_checkpoint(0, HashSet::new()).next_id(), 1);
     }
 }

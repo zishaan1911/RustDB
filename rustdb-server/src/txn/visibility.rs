@@ -155,8 +155,8 @@ mod tests {
     }
 
     #[test]
-    fn recover_keeps_committed_and_continues_ids() {
-        let m = TxnManager::recover(5, [2, 4].into_iter().collect());
+    fn checkpoint_state_keeps_aborted_and_continues_ids() {
+        let m = TxnManager::from_checkpoint(6, [1, 3, 5].into_iter().collect());
         assert_eq!(m.status(2), TxnStatus::Committed);
         assert_eq!(m.status(3), TxnStatus::Aborted);
         let mut m = m;
