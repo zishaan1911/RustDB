@@ -5,5 +5,5 @@ pub mod reader;
 pub mod record;
 pub mod writer;
 
-pub use record::{Lsn, WalRecord};
+pub use record::{CheckpointState, Lsn, WalRecord};
 pub use writer::Wal;

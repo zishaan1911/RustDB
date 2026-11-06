@@ -2,7 +2,7 @@
 //!
 //! Payload encoding (little-endian): 1 tag byte, then fields in declaration order.
 //! u64/u32/u16 fixed width; String and Vec<u8> = u32 length + bytes.
-//! Tags: Insert=1, Delete=2, Commit=3, Abort=4.
+//! Tags: Insert=1, Delete=2, Commit=3, Abort=4, PageImage=5.
 
 use crate::error::{DbError, DbResult};
 use crate::storage::heap::Rid;
@@ -18,6 +18,47 @@ pub enum WalRecord {
     Delete { txn: u64, table: String, rid: Rid },
     Commit { txn: u64 },
     Abort { txn: u64 },
+    /// Full copy of a page as it was just before its first change after a checkpoint, so a
+    /// page torn by a crash can be restored and then redone. Belongs to no transaction (txn 0).
+    PageImage { table: String, page_id: u32, image: Vec<u8> },
+}
+
+/// Transaction state carried in the WAL header from the last checkpoint.
+/// Encoded as: next_txn u64, then u32 count + that many u64 aborted ids.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CheckpointState {
+    /// First transaction id not yet assigned at the checkpoint (0 in a brand-new log).
+    pub next_txn: u64,
+    /// Ids below `next_txn` that aborted (or never committed) and may still own tuples.
+    pub aborted: Vec<u64>,
+}
+
+impl CheckpointState {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + self.aborted.len() * 8);
+        out.extend_from_slice(&self.next_txn.to_le_bytes());
+        out.extend_from_slice(&(self.aborted.len() as u32).to_le_bytes());
+        for id in &self.aborted {
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        out
+    }
+
+    /// `DbError::Storage` on truncated input or trailing bytes.
+    pub fn decode(bytes: &[u8]) -> DbResult<CheckpointState> {
+        let mut c = Cursor { buf: bytes };
+        let next_txn = c.u64()?;
+        let count = c.u32()?;
+        // No up-front allocation: a garbage count must fail on truncation, not exhaust memory.
+        let mut aborted = Vec::new();
+        for _ in 0..count {
+            aborted.push(c.u64()?);
+        }
+        if !c.buf.is_empty() {
+            return Err(DbError::Storage("trailing bytes in checkpoint state".into()));
+        }
+        Ok(CheckpointState { next_txn, aborted })
+    }
 }
 
 fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
@@ -97,6 +138,12 @@ impl WalRecord {
                 out.push(4);
                 out.extend_from_slice(&txn.to_le_bytes());
             }
+            WalRecord::PageImage { table, page_id, image } => {
+                out.push(5);
+                put_bytes(&mut out, table.as_bytes());
+                out.extend_from_slice(&page_id.to_le_bytes());
+                put_bytes(&mut out, image);
+            }
         }
         out
     }
@@ -114,6 +161,7 @@ impl WalRecord {
             2 => WalRecord::Delete { txn: c.u64()?, table: c.string()?, rid: c.rid()? },
             3 => WalRecord::Commit { txn: c.u64()? },
             4 => WalRecord::Abort { txn: c.u64()? },
+            5 => WalRecord::PageImage { table: c.string()?, page_id: c.u32()?, image: c.bytes()? },
             t => return Err(DbError::Storage(format!("unknown WAL record tag {t}"))),
         };
         if !c.buf.is_empty() {
@@ -122,13 +170,14 @@ impl WalRecord {
         Ok(rec)
     }
 
-    /// The transaction this record belongs to.
+    /// The transaction this record belongs to (0 for PageImage).
     pub fn txn(&self) -> u64 {
         match self {
             WalRecord::Insert { txn, .. }
             | WalRecord::Delete { txn, .. }
             | WalRecord::Commit { txn }
             | WalRecord::Abort { txn } => *txn,
+            WalRecord::PageImage { .. } => 0,
         }
     }
 }
@@ -144,6 +193,7 @@ mod tests {
             WalRecord::Delete { txn: 2, table: "ünï".into(), rid },
             WalRecord::Commit { txn: 3 },
             WalRecord::Abort { txn: 4 },
+            WalRecord::PageImage { table: "t".into(), page_id: 9, image: vec![0xAB; 64] },
         ]
     }
 
@@ -151,8 +201,45 @@ mod tests {
     fn round_trip_each_variant() {
         for (i, r) in samples().into_iter().enumerate() {
             assert_eq!(WalRecord::decode(&r.encode()).unwrap(), r);
-            assert_eq!(r.txn(), i as u64 + 1);
+            // PageImage (the last sample) belongs to no transaction.
+            assert_eq!(r.txn(), if i == 4 { 0 } else { i as u64 + 1 });
         }
+    }
+
+    #[test]
+    fn page_image_round_trip_full_page() {
+        let r = WalRecord::PageImage {
+            table: "users".into(),
+            page_id: 42,
+            image: (0..8192).map(|i| i as u8).collect(),
+        };
+        assert_eq!(WalRecord::decode(&r.encode()).unwrap(), r);
+    }
+
+    #[test]
+    fn checkpoint_state_round_trip() {
+        let many = CheckpointState { next_txn: 100_000, aborted: (0..5000).collect() };
+        for s in [CheckpointState::default(), CheckpointState { next_txn: 7, aborted: vec![3] }, many] {
+            assert_eq!(CheckpointState::decode(&s.encode()).unwrap(), s);
+        }
+    }
+
+    #[test]
+    fn checkpoint_state_rejects_truncation_and_trailing() {
+        let b = CheckpointState { next_txn: 7, aborted: vec![1, 2, 3] }.encode();
+        for n in 0..b.len() {
+            assert!(CheckpointState::decode(&b[..n]).is_err());
+        }
+        let mut t = b;
+        t.push(0);
+        assert!(CheckpointState::decode(&t).is_err());
+    }
+
+    #[test]
+    fn checkpoint_state_rejects_huge_count() {
+        let mut b = 1u64.to_le_bytes().to_vec();
+        b.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(CheckpointState::decode(&b).is_err());
     }
 
     #[test]
