@@ -26,6 +26,8 @@ pub struct HeapFile {
     pages: HashMap<u32, Page>,
     /// Pages modified since the last `flush`.
     dirty: BTreeSet<u32>,
+    /// Pages whose pre-change image was handed out by `first_touch` since the last checkpoint.
+    touched: BTreeSet<u32>,
     /// During crash recovery a torn (checksum-failing) page is rebuilt from empty, which is
     /// safe only because the WAL holds every change since the table was created.
     pub(crate) recovering: bool,
@@ -38,6 +40,7 @@ impl HeapFile {
             disk: DiskManager::open(path).map_err(se)?,
             pages: HashMap::new(),
             dirty: BTreeSet::new(),
+            touched: BTreeSet::new(),
             recovering: false,
         })
     }
@@ -56,12 +59,55 @@ impl HeapFile {
             return Err(DbError::RowTooLarge(tuple.len()));
         }
         check_tuple(tuple)?;
-        let n = self.num_pages();
-        let mut target = n;
-        if n > 0 && can_fit(self.page(n - 1)?.data(), tuple.len()).map_err(se)? {
-            target = n - 1;
-        }
+        let target = self.insert_target(tuple.len())?;
         self.place(target, tuple, lsn)
+    }
+
+    /// The page `insert` would put a tuple of `len` bytes into (last page if it fits, else a new
+    /// page id = `num_pages()`). `DbError::RowTooLarge` as in `insert`.
+    pub fn insert_target(&mut self, len: usize) -> DbResult<u32> {
+        if len > PAGE_SIZE - HEADER_SIZE - SLOT_SIZE {
+            return Err(DbError::RowTooLarge(len));
+        }
+        let n = self.num_pages();
+        if n > 0 && can_fit(self.page(n - 1)?.data(), len).map_err(se)? {
+            return Ok(n - 1);
+        }
+        Ok(n)
+    }
+
+    /// First call for a page since open/the last `checkpoint` returns the page's current bytes
+    /// (to log as a full-page image) and remembers it; later calls return `None`.
+    pub fn first_touch(&mut self, page_id: u32) -> DbResult<Option<Vec<u8>>> {
+        if self.touched.contains(&page_id) {
+            return Ok(None);
+        }
+        let image = self.page(page_id)?.data().to_vec();
+        self.touched.insert(page_id);
+        Ok(Some(image))
+    }
+
+    /// Recovery: replace the page wholesale with `image`, creating missing pages before it.
+    /// No LSN check: images always apply.
+    pub fn restore_page(&mut self, page_id: u32, image: &[u8]) -> DbResult<()> {
+        let buf: [u8; PAGE_SIZE] = image.try_into().map_err(|_| {
+            DbError::Storage(format!("page image of {} bytes, expected {}", image.len(), PAGE_SIZE))
+        })?;
+        for id in self.num_pages()..page_id {
+            self.page(id)?;
+        }
+        self.pages.insert(page_id, Page::from_bytes(buf));
+        self.dirty.insert(page_id);
+        self.touched.insert(page_id);
+        Ok(())
+    }
+
+    /// `flush`, then fsync the file, then forget which pages were touched.
+    pub fn checkpoint(&mut self) -> DbResult<()> {
+        self.flush()?;
+        self.disk.sync().map_err(se)?;
+        self.touched.clear();
+        Ok(())
     }
 
     /// Crash-recovery replay of an insert at a known `rid`. No-op if the page's LSN is already
@@ -313,6 +359,65 @@ mod tests {
         // Wrong slot is rejected.
         let bad = Rid { page_id: 2, slot_id: 5 };
         assert!(matches!(h.redo_insert(bad, &t, 10), Err(DbError::Storage(_))));
+    }
+
+    #[test]
+    fn insert_target_matches_insert() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = HeapFile::open(&dir.path().join("t.heap")).unwrap();
+        assert_eq!(h.insert_target(3000).unwrap(), 0);
+        for i in 0..3 {
+            let want = h.insert_target(3000).unwrap();
+            assert_eq!(h.insert(&tup(i, 1, 3000), i + 1).unwrap().page_id, want);
+        }
+        assert_eq!(h.num_pages(), 2);
+        assert!(matches!(h.insert_target(PAGE_SIZE), Err(DbError::RowTooLarge(_))));
+    }
+
+    #[test]
+    fn first_touch_once_until_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = HeapFile::open(&dir.path().join("t.heap")).unwrap();
+        let before = h.first_touch(0).unwrap().unwrap();
+        assert_eq!(before.len(), PAGE_SIZE);
+        h.insert(&tup(1, 1, 30), 1).unwrap();
+        assert!(h.first_touch(0).unwrap().is_none());
+        // The image is the page as it was before the insert.
+        let mut p = Page::from_bytes(before.try_into().unwrap());
+        assert_eq!(read_slot_count(p.data_mut()).unwrap(), 0);
+        h.checkpoint().unwrap();
+        let after = h.first_touch(0).unwrap().unwrap();
+        assert_eq!(read_slot_count(&after).unwrap(), 1);
+    }
+
+    #[test]
+    fn restore_page_overwrites_and_creates_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = HeapFile::open(&dir.path().join("t.heap")).unwrap();
+        assert!(matches!(h.restore_page(0, &[0u8; 10]), Err(DbError::Storage(_))));
+        let rid = h.insert(&tup(1, 1, 30), 1).unwrap();
+        // A plain insert does not count as a touch: the engine calls first_touch itself.
+        assert!(h.first_touch(0).unwrap().is_some());
+        let mut empty = Page::new();
+        PageHeader::initialize(&mut empty, 0).unwrap();
+        h.restore_page(0, empty.data()).unwrap();
+        assert!(h.page_tuples(rid.page_id).unwrap().is_empty());
+        h.restore_page(3, empty.data()).unwrap();
+        assert_eq!(h.num_pages(), 4);
+        assert!(h.first_touch(3).unwrap().is_none());
+    }
+
+    #[test]
+    fn checkpoint_persists_and_resets_touch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.heap");
+        let mut h = HeapFile::open(&path).unwrap();
+        h.insert(&tup(1, 4, 30), 1).unwrap();
+        assert!(h.first_touch(0).unwrap().is_some());
+        h.checkpoint().unwrap();
+        assert!(h.first_touch(0).unwrap().is_some());
+        let mut h2 = HeapFile::open(&path).unwrap();
+        assert_eq!(h2.page_tuples(0).unwrap().len(), 1);
     }
 
     #[test]
