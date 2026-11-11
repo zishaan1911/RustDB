@@ -13,7 +13,7 @@ pub enum ApiRole
     ReadOnly,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKey
 {
     pub id: String,
