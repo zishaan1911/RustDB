@@ -1,11 +1,18 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-lazy_static::lazy_static! 
+/// Unset until `init_audit_log`: events are then dropped (e.g. in tests).
+static AUDIT_LOG: Mutex<Option<File>> = Mutex::new(None);
+
+/// Append audit events to `path` from now on. The server points this into its data directory.
+pub fn init_audit_log(path: &Path) -> std::io::Result<()>
 {
-    static ref AUDIT_LOG: Mutex<Option<File>> = Mutex::new(open_audit_log());
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    *AUDIT_LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
+    Ok(())
 }
 
 /// Security audit event
@@ -44,21 +51,6 @@ pub fn write_audit(event: AuditEvent)
     if let Err(err) = file.write_all(line.as_bytes()) 
     {
         eprintln!("failed to write audit log: {}", err);
-    }
-}
-
-fn open_audit_log() -> Option<File> 
-{
-    match OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("audit.log")
-    {
-        Ok(file) => Some(file),
-        Err(err) => {
-            eprintln!("failed to open audit log: {}", err);
-            None
-        }
     }
 }
 
