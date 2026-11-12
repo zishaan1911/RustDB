@@ -1,16 +1,23 @@
 use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
+use axum::middleware::from_fn_with_state;
 use axum::routing::{get, post};
 use axum::Router;
 
 use crate::api::handlers::{health::health, query::query};
+use crate::catalog::api_keys::FileKeyStore;
 use crate::executor::Database;
+use crate::security::auth::middleware::require_auth;
 
 /// `POST /query` (raw SQL text body) and `GET /health`.
-pub fn router(db: Arc<Database>) -> Router {
-    Router::new()
-        .route("/query", post(query))
+/// `Some(keys)`: `/query` requires a valid API key (`/health` never does). `None`: open.
+pub fn router(db: Arc<Database>, keys: Option<Arc<FileKeyStore>>) -> Router {
+    let mut query_routes = Router::new().route("/query", post(query));
+    if let Some(keys) = keys {
+        query_routes = query_routes.route_layer(from_fn_with_state(keys, require_auth));
+    }
+    query_routes
         .route("/health", get(health))
         .layer(DefaultBodyLimit::max(1 << 20))
         .with_state(db)

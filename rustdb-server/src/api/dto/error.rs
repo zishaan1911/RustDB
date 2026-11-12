@@ -30,6 +30,9 @@ pub(crate) fn status_for(e: &DbError) -> StatusCode {
         DbError::TableNotFound(_) => StatusCode::NOT_FOUND,
         DbError::TableExists(_) | DbError::WriteConflict(_) => StatusCode::CONFLICT,
         DbError::Storage(_) | DbError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        DbError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+        DbError::Forbidden(_) => StatusCode::FORBIDDEN,
+        DbError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
     }
 }
 

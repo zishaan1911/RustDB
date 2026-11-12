@@ -24,6 +24,12 @@ pub enum DbError {
     Storage(String),
     #[error("internal error: {0}")]
     Internal(String),
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+    #[error("rate limited")]
+    RateLimited,
 }
 
 impl DbError {
@@ -40,6 +46,9 @@ impl DbError {
             DbError::RowTooLarge(_) => "ROW_TOO_LARGE",
             DbError::Storage(_) => "STORAGE_ERROR",
             DbError::Internal(_) => "INTERNAL_ERROR",
+            DbError::Unauthorized(_) => "UNAUTHORIZED",
+            DbError::Forbidden(_) => "FORBIDDEN",
+            DbError::RateLimited => "RATE_LIMITED",
         }
     }
 }
