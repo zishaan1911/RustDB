@@ -36,3 +36,14 @@ _Bug Fixed_
 
 - rustdb-server/src/wal/checksum.rs did not compile (stray comment line, slice concat in a test); it was hidden because the module was never built.
 - disk_manager.rs used `thiserror` and `tempfile` without declaring them.
+
+_New feature_
+
+- SQL: UPDATE, GROUP BY with COUNT/SUM/MIN/MAX, ORDER BY (expressions, aliases, positions, NULLS FIRST/LAST), LIMIT/OFFSET (rustdb-server/src/sql/, rustdb-server/src/executor/operators/{sort,limit,aggregate}.rs).
+- Checkpoints: the WAL now starts with a header carrying the transaction state; a checkpoint fsyncs every table and atomically swaps in a fresh log, so the WAL no longer grows forever. Full-page images after each checkpoint keep torn pages recoverable (rustdb-server/src/wal/, rustdb-server/src/storage/heap/heap_file.rs).
+- The transaction manager tracks aborted ids instead of every committed id (rustdb-server/src/txn/manager.rs).
+- API-key auth wired into the HTTP API: `rustdb-server create-key <role>`, a key store in `api_keys.json`, JSON 401/403/429 errors, read-only keys limited to SELECT, and a refusal to serve a non-loopback address without keys (rustdb-server/src/catalog/api_keys.rs, rustdb-server/src/security/auth/, rustdb-server/src/main.rs).
+
+_Bug Fixed_
+
+- The audit log was written to `audit.log` in whatever directory the process started from; it now lives in the data directory and is only opened when auth is on.
