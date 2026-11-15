@@ -14,7 +14,20 @@ cargo run -p rustdb-server
 | Env var           | Default          |                                             |
 |-------------------|------------------|---------------------------------------------|
 | `RUSTDB_DATA_DIR` | `./data`         | catalog, table files (`table_<name>.tbl`), `wal.log` |
-| `RUSTDB_ADDR`     | `127.0.0.1:5433` | listen address. The API has no auth yet: keep it on loopback. |
+| `RUSTDB_ADDR`     | `127.0.0.1:5433` | listen address |
+| `RUSTDB_REQUIRE_AUTH` | off          | `1`/`true`: refuse to start without API keys |
+
+## Authentication
+
+```sh
+rustdb-server create-key read-write     # or admin | read-only; prints <key_id>.<secret> once
+curl -H "Authorization: Bearer <key_id>.<secret>" -X POST localhost:5433/query --data-binary "SELECT 1"
+```
+
+Auth is on as soon as `<data_dir>/api_keys.json` holds a key (keys are argon2-hashed). Restart a
+running server to load new keys. Read-only keys may only run SELECT. Failed and successful
+logins go to `<data_dir>/audit.log`. Without keys the server only listens on loopback addresses
+and refuses to start on any other address.
 
 ## Query
 
@@ -44,8 +57,11 @@ Errors return a JSON body with a stable code:
 | Code | HTTP |
 |------|------|
 | `SYNTAX_ERROR`, `UNSUPPORTED`, `COLUMN_NOT_FOUND`, `TYPE_MISMATCH`, `ROW_TOO_LARGE` | 400 |
+| `UNAUTHORIZED` | 401 |
+| `FORBIDDEN` | 403 |
 | `TABLE_NOT_FOUND` | 404 |
 | `TABLE_EXISTS`, `WRITE_CONFLICT` | 409 |
+| `RATE_LIMITED` | 429 |
 | `STORAGE_ERROR`, `INTERNAL_ERROR` | 500 |
 
 `GET /health` returns `{"status":"ok"}`.
@@ -55,13 +71,17 @@ Errors return a JSON body with a stable code:
 - `CREATE TABLE [IF NOT EXISTS] t (col INT|TEXT|BOOL [NOT NULL|PRIMARY KEY], ...)`
   (`INTEGER`, `BIGINT`, `VARCHAR(n)`, `BOOLEAN` and similar spellings are accepted)
 - `INSERT INTO t [(cols)] VALUES (...), (...)`
-- `SELECT * | expr [AS alias], ... [FROM t] [WHERE expr]`
+- `SELECT * | expr [AS alias], ... [FROM t] [WHERE expr] [GROUP BY expr, ...]
+   [ORDER BY expr|alias|position [ASC|DESC] [NULLS FIRST|LAST], ...] [LIMIT n] [OFFSET n]`
+- Aggregates: `COUNT(*)`, `COUNT(x)`, `SUM(x)`, `MIN(x)`, `MAX(x)`
+- `UPDATE t SET col = expr, ... [WHERE expr]`
 - `DELETE FROM t [WHERE expr]`
 - Expressions: `= <> != < <= > >= AND OR NOT + - * / %`, `IS [NOT] NULL`, parentheses,
   with SQL three-valued NULL logic.
 
-Not yet: `UPDATE`, joins, `ORDER BY`, `LIMIT`, aggregates, indexes, and the ML engine
-(`TRAIN MODEL` / `PREDICT()`), which the scope document puts after the MVP.
+Not yet: joins, `HAVING`, `DISTINCT`, `AVG` (there is no fractional type yet), `DROP TABLE`,
+indexes, and the ML engine (`TRAIN MODEL` / `PREDICT()`), which the scope document puts after
+the MVP.
 
 ## How it works
 
@@ -72,14 +92,22 @@ Not yet: `UPDATE`, joins, `ORDER BY`, `LIMIT`, aggregates, indexes, and the ML e
   `rustdb-server/src/txn/`
 - **WAL**: inserts, deletes and commits are appended to `wal.log` (each record is
   length-prefixed and CRC-checked). A commit fsyncs the log before any data page is written.
-  On startup every record is redone (guarded by page LSNs), and torn pages are rebuilt.
-  Changes from transactions that never committed stay invisible, so no undo is needed.
-  `rustdb-server/src/wal/`, `rustdb-server/src/executor/engine.rs`
+  After each checkpoint, the first change to a page also logs a full image of the page as it
+  was. On startup every record is redone (guarded by page LSNs). A torn page is restored from
+  its image. Changes from transactions that never committed stay invisible, so no undo is
+  needed. `rustdb-server/src/wal/`, `rustdb-server/src/executor/engine.rs`
+- **Checkpoints**: once the log passes 16 MiB and no transaction is active, every table is
+  fsynced and a fresh log replaces the old one. The new log starts with a header carrying the
+  next transaction id and the ids of aborted transactions. Every startup also checkpoints after
+  recovery.
 - **Execution**: sqlparser-rs is lowered into a small AST (`rustdb-server/src/sql/`), then run
-  by Volcano-style SeqScan, Filter and Projection operators (`rustdb-server/src/executor/`).
+  by a Volcano pipeline: SeqScan → Filter → HashAggregate → Sort → Limit → Projection
+  (`rustdb-server/src/executor/`).
 
-Known MVP limits: each table is cached in memory once it is read (no eviction), and the WAL is
-never checkpointed or truncated.
+Known limits:
+- Each table is cached in memory once it is read (no eviction).
+- Under continuous overlapping transactions a checkpoint can be postponed indefinitely.
+- Aborted transaction ids are remembered until a vacuum exists to remove their rows.
 
 ## Test
 
