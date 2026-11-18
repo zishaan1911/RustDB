@@ -1,7 +1,7 @@
 //! Row codec: `Vec<Value>` <-> bytes, according to a `Schema`. (No MVCC header here.)
 //!
 //! Format: a null bitmap of ceil(n/8) bytes (bit i of byte i/8 set = column i is NULL), then for
-//! each non-null column in order: Int = 8 bytes i64 LE; Bool = 1 byte (0/1);
+//! each non-null column in order: Int = 8 bytes i64 LE; Float = 8 bytes f64 LE; Bool = 1 byte (0/1);
 //! Text = u32 LE byte length + UTF-8 bytes.
 
 use crate::catalog::{DataType, Schema};
@@ -32,6 +32,9 @@ pub fn encode_row(schema: &Schema, values: &[Value]) -> DbResult<Vec<u8>> {
                 out[i / 8] |= 1 << (i % 8);
             }
             (DataType::Int, Value::Int(x)) => out.extend_from_slice(&x.to_le_bytes()),
+            (DataType::Float, Value::Float(x)) => out.extend_from_slice(&x.to_le_bytes()),
+            // An integer literal is a valid value for a Float column.
+            (DataType::Float, Value::Int(x)) => out.extend_from_slice(&(*x as f64).to_le_bytes()),
             (DataType::Bool, Value::Bool(b)) => out.push(*b as u8),
             (DataType::Text, Value::Text(s)) => {
                 let len = u32::try_from(s.len()).map_err(|_| {
@@ -67,6 +70,7 @@ pub fn decode_row(schema: &Schema, bytes: &[u8]) -> DbResult<Vec<Value>> {
         }
         row.push(match col.data_type {
             DataType::Int => Value::Int(i64::from_le_bytes(take(8)?.try_into().unwrap())),
+            DataType::Float => Value::Float(f64::from_le_bytes(take(8)?.try_into().unwrap())),
             DataType::Bool => match take(1)?[0] {
                 0 => Value::Bool(false),
                 1 => Value::Bool(true),
@@ -123,6 +127,28 @@ mod tests {
             let bytes = encode_row(&s, &row).unwrap();
             assert_eq!(decode_row(&s, &bytes).unwrap(), row);
         }
+    }
+
+    #[test]
+    fn float_round_trip_and_int_coercion() {
+        let s = Schema::new(vec![col("f", DataType::Float, true), col("g", DataType::Float, true)]);
+        let row = vec![Value::Float(-1.5e300), Value::Null];
+        let bytes = encode_row(&s, &row).unwrap();
+        assert_eq!(bytes.len(), 1 + 8);
+        assert_eq!(decode_row(&s, &bytes).unwrap(), row);
+        let bytes = encode_row(&s, &[Value::Int(3), Value::Float(0.25)]).unwrap();
+        assert_eq!(decode_row(&s, &bytes).unwrap(), vec![Value::Float(3.0), Value::Float(0.25)]);
+        assert!(matches!(
+            encode_row(&s, &[Value::Text("x".into()), Value::Null]),
+            Err(DbError::TypeMismatch(_))
+        ));
+        assert!(matches!(decode_row(&s, &bytes[..bytes.len() - 1]), Err(DbError::Storage(_))));
+    }
+
+    #[test]
+    fn float_into_int_column_is_mismatch() {
+        let s = Schema::new(vec![col("i", DataType::Int, true)]);
+        assert!(matches!(encode_row(&s, &[Value::Float(1.0)]), Err(DbError::TypeMismatch(_))));
     }
 
     #[test]

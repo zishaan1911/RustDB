@@ -1,10 +1,14 @@
 use serde::{Deserialize, Serialize};
 
+use crate::error::{DbError, DbResult};
+
 /// Column types supported by the MVP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DataType {
     /// 64-bit signed integer (SQL INT, INTEGER, BIGINT, SMALLINT).
     Int,
+    /// 64-bit IEEE float (SQL DOUBLE, FLOAT, REAL, DECIMAL, NUMERIC).
+    Float,
     /// UTF-8 string (SQL TEXT, VARCHAR(n), CHAR(n), STRING; the length is not enforced).
     Text,
     /// SQL BOOLEAN / BOOL.
@@ -32,9 +36,35 @@ impl Schema {
 
     /// Position of the column with this name, compared case-insensitively.
     pub fn index_of(&self, name: &str) -> Option<usize> {
-        self.columns
-            .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(name))
+        self.resolve(name).ok()
+    }
+
+    /// Resolve a column reference. Columns of a join are named `table.col`; a reference may
+    /// be `table.col` or a bare `col`, which must then be unambiguous. A qualified reference
+    /// also matches a bare column (single-table statements such as `UPDATE t ... WHERE t.id`).
+    pub fn resolve(&self, name: &str) -> DbResult<usize> {
+        let exact: Vec<usize> = self.matching(|c| c.eq_ignore_ascii_case(name));
+        let found = if !exact.is_empty() {
+            exact
+        } else {
+            let (qualified, short) = match name.rsplit_once('.') {
+                Some((_, s)) => (true, s),
+                None => (false, name),
+            };
+            self.matching(|c| match c.rsplit_once('.') {
+                Some((_, cs)) => !qualified && cs.eq_ignore_ascii_case(short),
+                None => c.eq_ignore_ascii_case(short),
+            })
+        };
+        match found[..] {
+            [i] => Ok(i),
+            [] => Err(DbError::ColumnNotFound(name.to_string())),
+            _ => Err(DbError::Syntax(format!("column reference {name} is ambiguous"))),
+        }
+    }
+
+    fn matching(&self, pred: impl Fn(&str) -> bool) -> Vec<usize> {
+        (0..self.columns.len()).filter(|&i| pred(&self.columns[i].name)).collect()
     }
 
     pub fn column_names(&self) -> Vec<String> {
