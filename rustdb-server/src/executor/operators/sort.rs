@@ -8,12 +8,16 @@ use crate::executor::row::Row;
 use crate::executor::value::Value;
 use crate::sql::OrderBy;
 
-/// Total order for two non-NULL values of the same type: Int numerically, Text by bytes,
-/// false < true. `DbError::TypeMismatch` for different types. NULLs are the caller's job
+/// Total order for two non-NULL values of the same type: Int and Float numerically (they mix;
+/// floats use `total_cmp`), Text by bytes, false < true. `DbError::TypeMismatch` for other
+/// type pairs. NULLs are the caller's job
 /// (`Sort` places them per `OrderBy::nulls_first`; MIN/MAX skip them).
 pub fn compare(a: &Value, b: &Value) -> DbResult<Ordering> {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => Ok(x.cmp(y)),
+        (Value::Float(x), Value::Float(y)) => Ok(x.total_cmp(y)),
+        (Value::Int(x), Value::Float(y)) => Ok((*x as f64).total_cmp(y)),
+        (Value::Float(x), Value::Int(y)) => Ok(x.total_cmp(&(*y as f64))),
         (Value::Text(x), Value::Text(y)) => Ok(x.as_bytes().cmp(y.as_bytes())),
         (Value::Bool(x), Value::Bool(y)) => Ok(x.cmp(y)),
         _ => Err(DbError::TypeMismatch(format!("cannot compare {a:?} with {b:?}"))),
@@ -150,6 +154,14 @@ mod tests {
         assert_eq!(compare(&Value::Text("B".into()), &Value::Text("a".into())), Ok(Ordering::Less));
         assert_eq!(compare(&Value::Bool(false), &Value::Bool(true)), Ok(Ordering::Less));
         assert_eq!(compare(&Value::Bool(true), &Value::Bool(true)), Ok(Ordering::Equal));
+    }
+
+    #[test]
+    fn compare_floats() {
+        assert_eq!(compare(&Value::Float(1.5), &Value::Float(2.5)), Ok(Ordering::Less));
+        assert_eq!(compare(&Value::Int(2), &Value::Float(1.5)), Ok(Ordering::Greater));
+        assert_eq!(compare(&Value::Float(2.0), &Value::Int(2)), Ok(Ordering::Equal));
+        assert_eq!(compare(&Value::Float(f64::NAN), &Value::Float(1.0)), Ok(Ordering::Greater));
     }
 
     #[test]

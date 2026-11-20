@@ -15,8 +15,9 @@ use crate::sql::{AggFunc, Expr};
 /// Groups come out in order of first appearance. With no `group_by`, exactly one row is
 /// produced even for empty input; with `group_by` and empty input, none.
 /// - COUNT(*) (`arg: None`) counts rows; COUNT(x) counts non-NULL x. Result Int, never NULL.
-/// - SUM(x): Int only (else TypeMismatch), checked (overflow is TypeMismatch("integer
-///   overflow")); NULL if no non-NULL input.
+/// - SUM(x): Int input gives Int (checked; overflow is TypeMismatch("integer overflow")); any
+///   Float input makes the result Float; other types are TypeMismatch. NULL if no non-NULL input.
+/// - AVG(x): Float (sum as f64 / count of non-NULL); NULL if no non-NULL input.
 /// - MIN/MAX(x): via `sort::compare`, ignoring NULLs; NULL if no non-NULL input.
 /// Group keys compare by value; NULL keys form one group.
 pub struct HashAggregate<'a> {
@@ -52,16 +53,33 @@ impl Acc {
         };
         match func {
             AggFunc::Sum => {
-                let Value::Int(i) = v else {
-                    return Err(DbError::TypeMismatch(format!("SUM needs an integer, got {v:?}")));
+                self.val = Some(match (self.val.take(), v) {
+                    (None, v @ (Value::Int(_) | Value::Float(_))) => v,
+                    (Some(Value::Int(a)), Value::Int(i)) => Value::Int(
+                        a.checked_add(i)
+                            .ok_or_else(|| DbError::TypeMismatch("integer overflow".into()))?,
+                    ),
+                    (Some(Value::Int(a)), Value::Float(f)) => Value::Float(a as f64 + f),
+                    (Some(Value::Float(a)), Value::Int(i)) => Value::Float(a + i as f64),
+                    (Some(Value::Float(a)), Value::Float(f)) => Value::Float(a + f),
+                    (_, v) => {
+                        return Err(DbError::TypeMismatch(format!("SUM needs a number, got {v:?}")))
+                    }
+                });
+            }
+            AggFunc::Avg => {
+                let x = match v {
+                    Value::Int(i) => i as f64,
+                    Value::Float(f) => f,
+                    v => return Err(DbError::TypeMismatch(format!("AVG needs a number, got {v:?}"))),
                 };
-                let sum = match self.val {
-                    Some(Value::Int(acc)) => acc
-                        .checked_add(i)
-                        .ok_or_else(|| DbError::TypeMismatch("integer overflow".into()))?,
-                    _ => i,
+                let Some(Value::Float(sum)) = self.val.take() else {
+                    self.val = Some(Value::Float(x));
+                    self.count += 1;
+                    return Ok(());
                 };
-                self.val = Some(Value::Int(sum));
+                self.val = Some(Value::Float(sum + x));
+                self.count += 1;
             }
             AggFunc::Min | AggFunc::Max => {
                 let replace = match &self.val {
@@ -83,6 +101,10 @@ impl Acc {
     fn finish(self, func: AggFunc) -> Value {
         match func {
             AggFunc::Count => Value::Int(self.count),
+            AggFunc::Avg => match self.val {
+                Some(Value::Float(sum)) if self.count > 0 => Value::Float(sum / self.count as f64),
+                _ => Value::Null,
+            },
             _ => self.val.unwrap_or(Value::Null),
         }
     }
@@ -274,6 +296,39 @@ mod tests {
         let data = vec![(i(1), Value::Text("a".into()))];
         let err = run(data, vec![], vec![(AggFunc::Sum, col("x"))]).unwrap_err();
         assert!(matches!(err, DbError::TypeMismatch(_)));
+    }
+
+    #[test]
+    fn float_sum_avg_min_max() {
+        let f = Value::Float;
+        let data = vec![(i(1), f(1.5)), (i(1), Value::Null), (i(1), i(2)), (i(1), f(4.0))];
+        let aggs = vec![
+            (AggFunc::Sum, col("x")),
+            (AggFunc::Avg, col("x")),
+            (AggFunc::Min, col("x")),
+            (AggFunc::Max, col("x")),
+        ];
+        let out = run(data, vec![], aggs).unwrap();
+        assert_eq!(out, vec![vec![f(7.5), f(2.5), f(1.5), f(4.0)]]);
+    }
+
+    #[test]
+    fn avg_of_ints_is_float_and_null_when_empty() {
+        let aggs = vec![(AggFunc::Avg, col("x"))];
+        let out = run(vec![(i(1), i(1)), (i(1), i(2)), (i(1), Value::Null)], vec![], aggs.clone()).unwrap();
+        assert_eq!(out, vec![vec![Value::Float(1.5)]]);
+        assert_eq!(run(vec![], vec![], aggs.clone()).unwrap(), vec![vec![Value::Null]]);
+        assert_eq!(run(vec![(i(1), Value::Null)], vec![], aggs).unwrap(), vec![vec![Value::Null]]);
+        let err = run(vec![(i(1), Value::Text("a".into()))], vec![], vec![(AggFunc::Avg, col("x"))]).unwrap_err();
+        assert!(matches!(err, DbError::TypeMismatch(_)));
+    }
+
+    #[test]
+    fn sum_of_ints_stays_int_and_mixed_is_float() {
+        let aggs = vec![(AggFunc::Sum, col("x"))];
+        assert_eq!(run(vec![(i(1), i(1)), (i(1), i(2))], vec![], aggs.clone()).unwrap(), vec![vec![i(3)]]);
+        let mixed = vec![(i(1), i(1)), (i(1), Value::Float(0.5))];
+        assert_eq!(run(mixed, vec![], aggs).unwrap(), vec![vec![Value::Float(1.5)]]);
     }
 
     #[test]
