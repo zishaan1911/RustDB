@@ -1,13 +1,21 @@
 pub mod aggregate;
 pub mod filter;
+pub mod hash_join;
+pub mod index_scan;
 pub mod limit;
+pub mod ml_predict;
+pub mod nested_loop_join;
 pub mod projection;
 pub mod seq_scan;
 pub mod sort;
 
 pub use aggregate::HashAggregate;
 pub use filter::Filter;
+pub use hash_join::HashJoin;
+pub use index_scan::IndexScan;
 pub use limit::Limit;
+pub use ml_predict::MlPredict;
+pub use nested_loop_join::NestedLoopJoin;
 pub use projection::Projection;
 pub use seq_scan::SeqScan;
 pub use sort::Sort;
