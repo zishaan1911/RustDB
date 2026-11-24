@@ -1,7 +1,7 @@
 //! A table's tuples in one file of 8 KiB slotted pages.
 //!
-//! shortcut: every page read is kept in memory (no eviction), so a table must fit in RAM;
-//! swap in a real buffer pool when tables outgrow memory.
+//! Clean pages are cached with approximate-LRU eviction; dirty pages stay in memory until
+//! `flush`, so a single commit's changes must fit in RAM.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Display;
@@ -12,12 +12,25 @@ use crate::storage::disk::DiskManager;
 use crate::storage::heap::rid::Rid;
 use crate::storage::heap::tuple_header::{TupleHeader, TUPLE_HEADER_SIZE};
 use crate::storage::page::{
-    allocate_tuple, can_fit, checksum, is_tombstone, read_slot_count, tuple_data, tuple_data_mut,
-    Page, PageHeader, HEADER_SIZE, PAGE_SIZE, SLOT_SIZE,
+    allocate_tuple, can_fit, checksum, free_space, is_tombstone, read_slot, read_slot_count,
+    tombstone_slot, tuple_data, tuple_data_mut, write_free_space_ptr, write_slot, Page,
+    PageHeader, HEADER_SIZE, PAGE_SIZE, SLOT_SIZE,
 };
+
+/// Free space below which a vacuumed page is no longer worth trying for inserts.
+const MIN_USEFUL_FREE: usize = 64;
+const MIN_CACHE_CAPACITY: usize = 16;
 
 fn se(e: impl Display) -> DbError {
     DbError::Storage(e.to_string())
+}
+
+/// What vacuum does with one live (non-tombstone) tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TupleFate {
+    Keep,
+    Remove,
+    ClearXmax,
 }
 
 pub struct HeapFile {
@@ -28,6 +41,13 @@ pub struct HeapFile {
     dirty: BTreeSet<u32>,
     /// Pages whose pre-change image was handed out by `first_touch` since the last checkpoint.
     touched: BTreeSet<u32>,
+    /// Access counter value at each page's last use (approximate LRU).
+    last_use: HashMap<u32, u64>,
+    clock: u64,
+    /// Max clean pages kept in memory.
+    capacity: usize,
+    /// Pages where vacuum freed space, tried first by `insert_target`.
+    candidates: BTreeSet<u32>,
     /// During crash recovery a torn (checksum-failing) page is rebuilt from empty, which is
     /// safe only because the WAL holds every change since the table was created.
     pub(crate) recovering: bool,
@@ -41,8 +61,113 @@ impl HeapFile {
             pages: HashMap::new(),
             dirty: BTreeSet::new(),
             touched: BTreeSet::new(),
+            last_use: HashMap::new(),
+            clock: 0,
+            capacity: 4096,
+            candidates: BTreeSet::new(),
             recovering: false,
         })
+    }
+
+    /// Keep at most `n` (values below 16 are raised to 16) clean pages cached; dirty pages are
+    /// never evicted (they are flushed at commit).
+    pub fn set_cache_capacity(&mut self, n: usize) {
+        self.capacity = n.max(MIN_CACHE_CAPACITY);
+        self.evict(None);
+    }
+
+    /// Pages currently held in memory.
+    pub fn cached_pages(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// The tuple at `rid`, or None if the page or slot does not exist or the slot is a tombstone.
+    pub fn get(&mut self, rid: Rid) -> DbResult<Option<Vec<u8>>> {
+        if rid.page_id >= self.num_pages() {
+            return Ok(None);
+        }
+        let data = self.page(rid.page_id)?.data();
+        if rid.slot_id >= read_slot_count(data).map_err(se)?
+            || is_tombstone(data, rid.slot_id).map_err(se)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(tuple_data(data, rid.slot_id).map_err(se)?.to_vec()))
+    }
+
+    /// Visit every page. Where some tuple's fate is not `Keep`, hand `before_change` the page's
+    /// bytes if it is untouched since the last checkpoint, then tombstone the `Remove` tuples,
+    /// zero the xmax of `ClearXmax` tuples and compact the data area (slot ids never change).
+    /// Returns the number of tuples removed.
+    pub fn vacuum(
+        &mut self,
+        classify: &dyn Fn(&TupleHeader) -> TupleFate,
+        before_change: &mut dyn FnMut(u32, Vec<u8>) -> DbResult<()>,
+    ) -> DbResult<u64> {
+        let mut removed = 0u64;
+        for pid in 0..self.num_pages() {
+            let data = self.page(pid)?.data();
+            let mut changes = Vec::new();
+            for slot in 0..read_slot_count(data).map_err(se)? {
+                if is_tombstone(data, slot).map_err(se)? {
+                    continue;
+                }
+                let tuple = tuple_data(data, slot).map_err(se)?;
+                check_tuple(tuple)?;
+                match classify(&TupleHeader::read(tuple)) {
+                    TupleFate::Keep => {}
+                    fate => changes.push((slot, fate)),
+                }
+            }
+            if changes.is_empty() {
+                continue;
+            }
+            if !self.touched.contains(&pid) {
+                let image = self.page(pid)?.data().to_vec();
+                before_change(pid, image)?;
+                self.touched.insert(pid);
+            }
+            let buf = self.page(pid)?.data_mut();
+            let mut any_removed = false;
+            for (slot, fate) in changes {
+                if fate == TupleFate::Remove {
+                    tombstone_slot(buf, slot).map_err(se)?;
+                    removed += 1;
+                    any_removed = true;
+                } else {
+                    let tuple = tuple_data_mut(buf, slot).map_err(se)?;
+                    let mut header = TupleHeader::read(tuple);
+                    header.xmax = 0;
+                    header.write(tuple);
+                }
+            }
+            if any_removed {
+                compact(buf)?;
+            }
+            self.dirty.insert(pid);
+            if any_removed {
+                self.candidates.insert(pid);
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Drop clean pages, least recently used first, until at most `capacity` clean pages remain.
+    /// Dirty pages and `keep` are never evicted.
+    fn evict(&mut self, keep: Option<u32>) {
+        let mut clean = self.pages.len() - self.dirty.len().min(self.pages.len());
+        while clean > self.capacity {
+            let victim = self
+                .pages
+                .keys()
+                .filter(|p| !self.dirty.contains(*p) && Some(**p) != keep)
+                .min_by_key(|p| self.last_use.get(*p).copied().unwrap_or(0))
+                .copied();
+            let Some(v) = victim else { break };
+            self.pages.remove(&v);
+            self.last_use.remove(&v);
+            clean -= 1;
+        }
     }
 
     /// Number of pages in the table (on disk or created in memory, whichever is larger).
@@ -68,6 +193,14 @@ impl HeapFile {
     pub fn insert_target(&mut self, len: usize) -> DbResult<u32> {
         if len > PAGE_SIZE - HEADER_SIZE - SLOT_SIZE {
             return Err(DbError::RowTooLarge(len));
+        }
+        for pid in self.candidates.iter().copied().collect::<Vec<_>>() {
+            let free = free_space(self.page(pid)?.data()).map_err(se)?;
+            if free < MIN_USEFUL_FREE {
+                self.candidates.remove(&pid);
+            } else if free >= len + SLOT_SIZE {
+                return Ok(pid);
+            }
         }
         let n = self.num_pages();
         if n > 0 && can_fit(self.page(n - 1)?.data(), len).map_err(se)? {
@@ -186,6 +319,8 @@ impl HeapFile {
     /// The in-memory page, loading it (checksum-verified) from disk, or initialising a fresh
     /// one if it lies beyond the file.
     fn page(&mut self, pid: u32) -> DbResult<&mut Page> {
+        self.clock += 1;
+        self.last_use.insert(pid, self.clock);
         if !self.pages.contains_key(&pid) {
             let page = if pid < self.disk.num_pages() {
                 let mut buf = [0u8; PAGE_SIZE];
@@ -211,6 +346,7 @@ impl HeapFile {
                 page
             };
             self.pages.insert(pid, page);
+            self.evict(Some(pid));
         }
         Ok(self.pages.get_mut(&pid).expect("page just inserted"))
     }
@@ -244,6 +380,33 @@ impl HeapFile {
         self.dirty.insert(rid.page_id);
         Ok(())
     }
+}
+
+/// Slide live tuples up against the end of the page so tombstoned bytes become free space.
+/// Slot ids stay; dead slots point at the new free-space pointer to keep every offset in range.
+fn compact(page: &mut [u8]) -> DbResult<()> {
+    let mut live = Vec::new();
+    for slot in 0..read_slot_count(page).map_err(se)? {
+        let (offset, len) = read_slot(page, slot).map_err(se)?;
+        if len != 0 {
+            live.push((offset, len, slot));
+        }
+    }
+    // Highest offset first: each tuple only moves up, into space already vacated.
+    live.sort_by_key(|&(offset, _, _)| std::cmp::Reverse(offset));
+    let mut ptr = PAGE_SIZE;
+    for (offset, len, slot) in live {
+        let new = ptr - len as usize;
+        page.copy_within(offset as usize..offset as usize + len as usize, new);
+        write_slot(page, slot, new as u16, len).map_err(se)?;
+        ptr = new;
+    }
+    for slot in 0..read_slot_count(page).map_err(se)? {
+        if is_tombstone(page, slot).map_err(se)? {
+            write_slot(page, slot, ptr as u16, 0).map_err(se)?;
+        }
+    }
+    write_free_space_ptr(page, ptr as u16).map_err(se)
 }
 
 /// A tuple must carry its MVCC header (also keeps a slot from looking like a tombstone).
@@ -418,6 +581,118 @@ mod tests {
         assert!(h.first_touch(0).unwrap().is_some());
         let mut h2 = HeapFile::open(&path).unwrap();
         assert_eq!(h2.page_tuples(0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn get_existing_missing_tombstone_and_out_of_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = HeapFile::open(&dir.path().join("t.heap")).unwrap();
+        let t = tup(1, 6, 30);
+        let rid = h.insert(&t, 1).unwrap();
+        assert_eq!(h.get(rid).unwrap(), Some(t));
+        assert_eq!(h.get(Rid { page_id: 0, slot_id: 9 }).unwrap(), None);
+        assert_eq!(h.get(Rid { page_id: 7, slot_id: 0 }).unwrap(), None);
+        h.set_xmax(rid, 2, 2).unwrap();
+        h.vacuum(&|_| TupleFate::Remove, &mut |_, _| Ok(())).unwrap();
+        assert_eq!(h.get(rid).unwrap(), None);
+    }
+
+    #[test]
+    fn vacuum_removes_clears_compacts_and_logs_once_per_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.heap");
+        let mut h = HeapFile::open(&path).unwrap();
+        let a = h.insert(&tup(1, 1, 1000), 1).unwrap();
+        let b = h.insert(&tup(2, 2, 1000), 2).unwrap();
+        let c = h.insert(&tup(3, 3, 1000), 3).unwrap();
+        h.set_xmax(b, 5, 4).unwrap();
+        h.set_xmax(c, 9, 5).unwrap();
+        h.checkpoint().unwrap();
+        let pre = h.pages[&0].data().to_vec();
+        let free_before = free_space(h.pages[&0].data()).unwrap();
+
+        let classify = |hd: &TupleHeader| match hd.xmax {
+            5 => TupleFate::Remove,
+            9 => TupleFate::ClearXmax,
+            _ => TupleFate::Keep,
+        };
+        let mut calls: Vec<(u32, Vec<u8>)> = Vec::new();
+        let n = h
+            .vacuum(&classify, &mut |p, img| {
+                calls.push((p, img));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(calls, vec![(0, pre)]);
+        assert_eq!(free_space(h.pages[&0].data()).unwrap(), free_before + 1000);
+        assert_eq!(h.get(a).unwrap(), Some(tup(1, 1, 1000)));
+        assert_eq!(h.get(b).unwrap(), None);
+        assert_eq!(h.get(c).unwrap(), Some(tup(3, 3, 1000)));
+
+        // Same checkpoint cycle: no second image.
+        h.set_xmax(a, 5, 6).unwrap();
+        let n = h.vacuum(&classify, &mut |_, _| panic!("already touched")).unwrap();
+        assert_eq!(n, 1);
+
+        h.checkpoint().unwrap();
+        let mut h2 = HeapFile::open(&path).unwrap();
+        assert_eq!(h2.get(a).unwrap(), None);
+        assert_eq!(h2.get(c).unwrap(), Some(tup(3, 3, 1000)));
+        assert_eq!(h2.page_tuples(0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn insert_reuses_vacuumed_space_in_earlier_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = HeapFile::open(&dir.path().join("t.heap")).unwrap();
+        let first = h.insert(&tup(1, 1, 3000), 1).unwrap();
+        h.insert(&tup(2, 2, 3000), 2).unwrap();
+        h.insert(&tup(3, 3, 3000), 3).unwrap();
+        assert_eq!(h.num_pages(), 2);
+        h.set_xmax(first, 7, 4).unwrap();
+        h.vacuum(&|hd| if hd.xmax == 7 { TupleFate::Remove } else { TupleFate::Keep }, &mut |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(h.insert_target(3000).unwrap(), 0);
+        assert_eq!(h.insert(&tup(4, 4, 3000), 5).unwrap().page_id, 0);
+    }
+
+    #[test]
+    fn cache_stays_bounded_while_scanning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.heap");
+        let mut h = HeapFile::open(&path).unwrap();
+        for i in 0..200u64 {
+            h.insert(&tup(i, i as u8, 3000), i + 1).unwrap();
+        }
+        h.flush().unwrap();
+        let mut h2 = HeapFile::open(&path).unwrap();
+        h2.set_cache_capacity(1);
+        assert_eq!(h2.num_pages(), 100);
+        for p in 0..100u32 {
+            let tuples = h2.page_tuples(p).unwrap();
+            assert_eq!(tuples.len(), 2);
+            for (k, (_, t)) in tuples.iter().enumerate() {
+                let i = p as u64 * 2 + k as u64;
+                assert_eq!(*t, tup(i, i as u8, 3000));
+            }
+            assert!(h2.cached_pages() <= 16);
+        }
+    }
+
+    #[test]
+    fn dirty_pages_are_not_evicted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = HeapFile::open(&dir.path().join("t.heap")).unwrap();
+        for i in 0..40u64 {
+            h.insert(&tup(i, 1, 3000), i + 1).unwrap();
+        }
+        h.set_cache_capacity(16);
+        assert_eq!(h.cached_pages(), 20);
+        h.flush().unwrap();
+        h.set_cache_capacity(16);
+        assert_eq!(h.cached_pages(), 16);
+        assert_eq!(h.page_tuples(0).unwrap().len(), 2);
     }
 
     #[test]
