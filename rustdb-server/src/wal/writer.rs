@@ -50,14 +50,18 @@ impl Wal {
             return Ok((Wal { file, path, lsn_base: 0, header_len: len, end: len }, state, vec![]));
         }
 
-        let (lsn_base, state, header_len) = reader::read_header(&bytes)?;
-        let (records, valid_len) = reader::read_all(&bytes, header_len, lsn_base);
+        let (lsn_base, state, records, valid_len) = reader::read_log(&bytes)?;
         if valid_len < bytes.len() as u64 {
             file.set_len(valid_len)?;
             file.sync_data()?;
         }
-        let header_len = header_len as u64;
+        // The header encoding is deterministic, so re-encoding gives its on-disk length.
+        let header_len = encode_header(lsn_base, &state).len() as u64;
         Ok((Wal { file, path, lsn_base, header_len, end: valid_len }, state, records))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Append one framed record (written to the OS, not fsynced). Returns its LSN.
@@ -130,11 +134,11 @@ mod tests {
         vec![
             WalRecord::Insert {
                 txn: 1,
-                table: "t".into(),
+                table: 1,
                 rid: Rid { page_id: 1, slot_id: 2 },
                 tuple: vec![9, 8, 7],
             },
-            WalRecord::Delete { txn: 1, table: "t".into(), rid: Rid { page_id: 1, slot_id: 2 } },
+            WalRecord::Delete { txn: 1, table: 1, rid: Rid { page_id: 1, slot_id: 2 } },
             WalRecord::Commit { txn: 1 },
         ]
     }
@@ -163,6 +167,7 @@ mod tests {
         assert_eq!(state, CheckpointState::default());
         assert!(got.is_empty());
         assert_eq!(wal.records_len(), 0);
+        assert_eq!(wal.path(), path.as_path());
         assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
     }
 
@@ -183,7 +188,7 @@ mod tests {
     fn page_image_survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wal.log");
-        let rec = WalRecord::PageImage { table: "t".into(), page_id: 3, image: vec![7; 8192] };
+        let rec = WalRecord::PageImage { table: 1, page_id: 3, image: vec![7; 8192] };
         let (mut wal, _, _) = Wal::open(&path).unwrap();
         let lsn = wal.append(&rec).unwrap();
         wal.sync().unwrap();

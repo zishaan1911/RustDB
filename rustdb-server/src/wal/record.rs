@@ -1,7 +1,7 @@
 //! WAL record types and their binary encoding.
 //!
 //! Payload encoding (little-endian): 1 tag byte, then fields in declaration order.
-//! u64/u32/u16 fixed width; String and Vec<u8> = u32 length + bytes.
+//! u64/u32/u16 fixed width (table ids are u32); Vec<u8> = u32 length + bytes.
 //! Tags: Insert=1, Delete=2, Commit=3, Abort=4, PageImage=5.
 
 use crate::error::{DbError, DbResult};
@@ -13,14 +13,14 @@ pub type Lsn = u64;
 #[derive(Debug, Clone, PartialEq)]
 pub enum WalRecord {
     /// `tuple` is the full stored tuple (MVCC header + row bytes).
-    Insert { txn: u64, table: String, rid: Rid, tuple: Vec<u8> },
+    Insert { txn: u64, table: u32, rid: Rid, tuple: Vec<u8> },
     /// Sets the tuple's xmax to `txn`.
-    Delete { txn: u64, table: String, rid: Rid },
+    Delete { txn: u64, table: u32, rid: Rid },
     Commit { txn: u64 },
     Abort { txn: u64 },
     /// Full copy of a page as it was just before its first change after a checkpoint, so a
     /// page torn by a crash can be restored and then redone. Belongs to no transaction (txn 0).
-    PageImage { table: String, page_id: u32, image: Vec<u8> },
+    PageImage { table: u32, page_id: u32, image: Vec<u8> },
 }
 
 /// Transaction state carried in the WAL header from the last checkpoint.
@@ -103,11 +103,6 @@ impl<'a> Cursor<'a> {
         Ok(self.take(n)?.to_vec())
     }
 
-    fn string(&mut self) -> DbResult<String> {
-        String::from_utf8(self.bytes()?)
-            .map_err(|_| DbError::Storage("invalid UTF-8 in WAL record".into()))
-    }
-
     fn rid(&mut self) -> DbResult<Rid> {
         Ok(Rid { page_id: self.u32()?, slot_id: self.u16()? })
     }
@@ -120,14 +115,14 @@ impl WalRecord {
             WalRecord::Insert { txn, table, rid, tuple } => {
                 out.push(1);
                 out.extend_from_slice(&txn.to_le_bytes());
-                put_bytes(&mut out, table.as_bytes());
+                out.extend_from_slice(&table.to_le_bytes());
                 put_rid(&mut out, *rid);
                 put_bytes(&mut out, tuple);
             }
             WalRecord::Delete { txn, table, rid } => {
                 out.push(2);
                 out.extend_from_slice(&txn.to_le_bytes());
-                put_bytes(&mut out, table.as_bytes());
+                out.extend_from_slice(&table.to_le_bytes());
                 put_rid(&mut out, *rid);
             }
             WalRecord::Commit { txn } => {
@@ -140,7 +135,7 @@ impl WalRecord {
             }
             WalRecord::PageImage { table, page_id, image } => {
                 out.push(5);
-                put_bytes(&mut out, table.as_bytes());
+                out.extend_from_slice(&table.to_le_bytes());
                 out.extend_from_slice(&page_id.to_le_bytes());
                 put_bytes(&mut out, image);
             }
@@ -148,20 +143,20 @@ impl WalRecord {
         out
     }
 
-    /// `DbError::Storage` on an unknown tag, truncated input, trailing bytes or invalid UTF-8.
+    /// `DbError::Storage` on an unknown tag, truncated input or trailing bytes.
     pub fn decode(bytes: &[u8]) -> DbResult<WalRecord> {
         let mut c = Cursor { buf: bytes };
         let rec = match c.take(1)?[0] {
             1 => WalRecord::Insert {
                 txn: c.u64()?,
-                table: c.string()?,
+                table: c.u32()?,
                 rid: c.rid()?,
                 tuple: c.bytes()?,
             },
-            2 => WalRecord::Delete { txn: c.u64()?, table: c.string()?, rid: c.rid()? },
+            2 => WalRecord::Delete { txn: c.u64()?, table: c.u32()?, rid: c.rid()? },
             3 => WalRecord::Commit { txn: c.u64()? },
             4 => WalRecord::Abort { txn: c.u64()? },
-            5 => WalRecord::PageImage { table: c.string()?, page_id: c.u32()?, image: c.bytes()? },
+            5 => WalRecord::PageImage { table: c.u32()?, page_id: c.u32()?, image: c.bytes()? },
             t => return Err(DbError::Storage(format!("unknown WAL record tag {t}"))),
         };
         if !c.buf.is_empty() {
@@ -189,11 +184,11 @@ mod tests {
     fn samples() -> Vec<WalRecord> {
         let rid = Rid { page_id: 7, slot_id: 3 };
         vec![
-            WalRecord::Insert { txn: 1, table: "users".into(), rid, tuple: vec![1, 2, 3] },
-            WalRecord::Delete { txn: 2, table: "ünï".into(), rid },
+            WalRecord::Insert { txn: 1, table: 1, rid, tuple: vec![1, 2, 3] },
+            WalRecord::Delete { txn: 2, table: u32::MAX, rid },
             WalRecord::Commit { txn: 3 },
             WalRecord::Abort { txn: 4 },
-            WalRecord::PageImage { table: "t".into(), page_id: 9, image: vec![0xAB; 64] },
+            WalRecord::PageImage { table: 258, page_id: 9, image: vec![0xAB; 64] },
         ]
     }
 
@@ -209,7 +204,7 @@ mod tests {
     #[test]
     fn page_image_round_trip_full_page() {
         let r = WalRecord::PageImage {
-            table: "users".into(),
+            table: 5,
             page_id: 42,
             image: (0..8192).map(|i| i as u8).collect(),
         };
@@ -268,17 +263,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_huge_length_and_bad_utf8() {
-        let mut b = vec![2];
-        b.extend_from_slice(&1u64.to_le_bytes());
-        b.extend_from_slice(&u32::MAX.to_le_bytes());
-        assert!(WalRecord::decode(&b).is_err());
+    fn table_id_is_u32_le() {
+        let rid = Rid { page_id: 0, slot_id: 0 };
+        let b = WalRecord::Delete { txn: 1, table: 0x0403_0201, rid }.encode();
+        assert_eq!(&b[9..13], &[1, 2, 3, 4]);
+        assert_eq!(b.len(), 1 + 8 + 4 + 6);
+    }
 
-        let mut b = vec![2];
+    #[test]
+    fn rejects_huge_length() {
+        // Insert whose tuple length claims u32::MAX bytes.
+        let mut b = vec![1];
         b.extend_from_slice(&1u64.to_le_bytes());
         b.extend_from_slice(&1u32.to_le_bytes());
-        b.push(0xFF);
         b.extend_from_slice(&[0; 6]);
+        b.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(WalRecord::decode(&b).is_err());
     }
 }

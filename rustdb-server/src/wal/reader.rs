@@ -51,6 +51,15 @@ pub fn read_all(bytes: &[u8], start: usize, lsn_base: u64) -> (Vec<(Lsn, WalReco
     (records, pos as u64)
 }
 
+/// Parse a whole log file (header + records) without modifying anything. Header problems
+/// (bad magic, short/corrupt header) -> `DbError::Storage`. Returns (lsn_base, checkpoint
+/// state, records with their LSNs, valid length in bytes; a torn tail stops parsing).
+pub fn read_log(bytes: &[u8]) -> DbResult<(u64, CheckpointState, Vec<(Lsn, WalRecord)>, u64)> {
+    let (lsn_base, state, header_len) = read_header(bytes)?;
+    let (records, valid_len) = read_all(bytes, header_len, lsn_base);
+    Ok((lsn_base, state, records, valid_len))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +134,50 @@ mod tests {
         let (recs, valid) = read_all(&bytes, 0, 0);
         assert_eq!(recs.len(), 1);
         assert_eq!(valid, good);
+    }
+
+    #[test]
+    fn read_log_fresh_log_has_no_records() {
+        let bytes = header(0, &CheckpointState::default());
+        let (base, state, recs, valid) = read_log(&bytes).unwrap();
+        assert_eq!((base, state), (0, CheckpointState::default()));
+        assert!(recs.is_empty());
+        assert_eq!(valid, bytes.len() as u64);
+    }
+
+    #[test]
+    fn read_log_with_records_and_u32_table_ids() {
+        let st = CheckpointState { next_txn: 3, aborted: vec![1] };
+        let mut bytes = header(500, &st);
+        let rid = crate::storage::heap::Rid { page_id: 1, slot_id: 2 };
+        let a = WalRecord::Insert { txn: 2, table: 7, rid, tuple: vec![1, 2] };
+        let b = WalRecord::Commit { txn: 2 };
+        bytes.extend(rec_frame(&a));
+        let first = 500 + bytes.len() as u64;
+        bytes.extend(rec_frame(&b));
+        let (base, got, recs, valid) = read_log(&bytes).unwrap();
+        assert_eq!((base, got), (500, st));
+        assert_eq!(recs, vec![(first, a), (500 + bytes.len() as u64, b)]);
+        assert_eq!(valid, bytes.len() as u64);
+    }
+
+    #[test]
+    fn read_log_stops_at_torn_tail() {
+        let mut bytes = header(0, &CheckpointState::default());
+        bytes.extend(rec_frame(&WalRecord::Commit { txn: 1 }));
+        let good = bytes.len() as u64;
+        bytes.extend_from_slice(&[200, 0, 0, 0, 1, 2]);
+        let (_, _, recs, valid) = read_log(&bytes).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(valid, good);
+    }
+
+    #[test]
+    fn read_log_rejects_bad_magic_and_short_header() {
+        let mut bytes = header(0, &CheckpointState::default());
+        assert!(matches!(read_log(&bytes[..10]), Err(DbError::Storage(_))));
+        bytes[0] ^= 1;
+        assert!(matches!(read_log(&bytes), Err(DbError::Storage(_))));
     }
 
     #[test]
