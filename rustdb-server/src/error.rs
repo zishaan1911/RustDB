@@ -30,6 +30,18 @@ pub enum DbError {
     Forbidden(String),
     #[error("rate limited")]
     RateLimited,
+    #[error("model not found: {0}")]
+    ModelNotFound(String),
+    #[error("training failed: {0}")]
+    Training(String),
+    #[error("index already exists: {0}")]
+    IndexExists(String),
+    #[error("index not found: {0}")]
+    IndexNotFound(String),
+    #[error("transaction not found: {0}")]
+    TransactionNotFound(u64),
+    #[error("busy: {0}")]
+    Busy(String),
 }
 
 impl DbError {
@@ -49,6 +61,12 @@ impl DbError {
             DbError::Unauthorized(_) => "UNAUTHORIZED",
             DbError::Forbidden(_) => "FORBIDDEN",
             DbError::RateLimited => "RATE_LIMITED",
+            DbError::ModelNotFound(_) => "MODEL_NOT_FOUND",
+            DbError::Training(_) => "TRAINING_ERROR",
+            DbError::IndexExists(_) => "INDEX_EXISTS",
+            DbError::IndexNotFound(_) => "INDEX_NOT_FOUND",
+            DbError::TransactionNotFound(_) => "TRANSACTION_NOT_FOUND",
+            DbError::Busy(_) => "BUSY",
         }
     }
 }

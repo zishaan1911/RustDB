@@ -85,6 +85,16 @@ impl TxnManager {
     pub fn has_active(&self) -> bool {
         !self.active.is_empty()
     }
+
+    pub fn active_count(&self) -> usize {
+        self.active.len()
+    }
+
+    /// After a vacuum has removed every tuple an aborted transaction wrote (and cleared every
+    /// xmax it set), its id no longer needs remembering.
+    pub fn clear_aborted(&mut self) {
+        self.aborted.clear();
+    }
 }
 
 impl Default for TxnManager {
