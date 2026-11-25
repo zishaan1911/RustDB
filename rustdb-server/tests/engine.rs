@@ -52,7 +52,7 @@ fn errors_carry_codes() {
     assert_eq!(code("SELECT nope FROM t"), "COLUMN_NOT_FOUND");
     assert_eq!(code("INSERT INTO t VALUES ('x')"), "TYPE_MISMATCH");
     assert_eq!(code("INSERT INTO t VALUES (NULL)"), "TYPE_MISMATCH");
-    assert_eq!(code("SELECT * FROM t JOIN t AS u ON t.id = u.id"), "UNSUPPORTED");
+    assert_eq!(code("SELECT id FROM t UNION SELECT id FROM t"), "UNSUPPORTED");
     assert_eq!(code("CREATE TABLE \"../evil\" (x INT)"), "UNSUPPORTED");
     let big = "x".repeat(9000);
     db.execute("CREATE TABLE b (s TEXT)").unwrap();
@@ -107,7 +107,7 @@ fn recovery_redoes_committed_work_from_the_wal() {
         db.execute("INSERT INTO t VALUES (4, 'd'); SELECT nope FROM t").unwrap_err();
     }
     // Simulate losing every data page write: only the WAL survives.
-    let tbl = dir.path().join("table_t.tbl");
+    let tbl = dir.path().join("table_2.tbl"); // table 1 is __models
     fs::write(&tbl, b"").unwrap();
 
     let db = Database::open(dir.path()).unwrap();
@@ -168,7 +168,7 @@ fn torn_data_page_is_rebuilt_from_the_wal() {
         db.execute("DELETE FROM t WHERE id = 1").unwrap();
     }
     // A half-finished page write: the checksum no longer matches.
-    let tbl = dir.path().join("table_t.tbl");
+    let tbl = dir.path().join("table_2.tbl"); // table 1 is __models
     let mut bytes = fs::read(&tbl).unwrap();
     bytes[8000] ^= 0xff;
     fs::write(&tbl, &bytes).unwrap();
@@ -299,7 +299,7 @@ fn page_torn_after_a_checkpoint_is_restored_from_its_image() {
         assert!(db.checkpoint().unwrap());
         db.execute("INSERT INTO t VALUES (3)").unwrap(); // logs a pre-image of page 0
     }
-    let tbl = dir.path().join("table_t.tbl");
+    let tbl = dir.path().join("table_2.tbl"); // table 1 is __models
     let mut bytes = fs::read(&tbl).unwrap();
     bytes[8100] ^= 0xff;
     fs::write(&tbl, &bytes).unwrap();
@@ -315,7 +315,7 @@ fn corruption_outside_a_crash_window_is_reported_not_hidden() {
         db.execute("CREATE TABLE t (id INT); INSERT INTO t VALUES (1)").unwrap();
     }
     Database::open(dir.path()).unwrap(); // checkpoint: nothing left in the WAL for page 0
-    let tbl = dir.path().join("table_t.tbl");
+    let tbl = dir.path().join("table_2.tbl"); // table 1 is __models
     let mut bytes = fs::read(&tbl).unwrap();
     bytes[8100] ^= 0xff;
     fs::write(&tbl, &bytes).unwrap();
