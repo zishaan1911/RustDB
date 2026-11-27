@@ -14,7 +14,7 @@ argon2 = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 rand_core = "0.6"
 lazy_static = "1.4"
-tokio = { version = "1.33", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.33", features = ["macros", "rt-multi-thread", "signal"] }
 tower = "0.4"
 # C++ bridge runtime dependency
 cxx = "1.0"
@@ -22,6 +22,8 @@ crc32fast = "1"
 sqlparser = "0.64.0"
 serde_json = "1.0.157"
 thiserror = "2.0.21"
+toml = "0.8"
+tower-http = { version = "0.4", features = ["fs", "trace"] }
 
 [build-dependencies]
 # Build-time helper used by build.rs to run cxx codegen and compile C++ sources
