@@ -36,7 +36,7 @@ async fn api_key_auth_and_roles() {
     let admin = new_key(&mut store, ApiRole::Admin);
     let rw = new_key(&mut store, ApiRole::ReadWrite);
     let ro = new_key(&mut store, ApiRole::ReadOnly);
-    let app = router(Arc::new(Database::open(dir.path()).unwrap()), Some(Arc::new(store)));
+    let app = router(Arc::new(Database::open(dir.path()).unwrap()), Some(Arc::new(store)), None);
 
     let (s, body) = call(app.clone(), "/health", None, "").await;
     assert_eq!((s, body), (StatusCode::OK, json!({"status": "ok"})));

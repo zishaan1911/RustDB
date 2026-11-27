@@ -18,7 +18,7 @@ async fn call(app: axum::Router, method: &str, uri: &str, body: &str) -> (Status
 #[tokio::test]
 async fn query_endpoint_round_trip_and_errors() {
     let dir = tempfile::tempdir().unwrap();
-    let app = router(Arc::new(Database::open(dir.path()).unwrap()), None);
+    let app = router(Arc::new(Database::open(dir.path()).unwrap()), None, None);
 
     let (s, body) = call(app.clone(), "GET", "/health", "").await;
     assert_eq!((s, body), (StatusCode::OK, json!({"status": "ok"})));
