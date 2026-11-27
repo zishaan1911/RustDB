@@ -33,6 +33,12 @@ pub(crate) fn status_for(e: &DbError) -> StatusCode {
         DbError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
         DbError::Forbidden(_) => StatusCode::FORBIDDEN,
         DbError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        DbError::Training(_) => StatusCode::BAD_REQUEST,
+        DbError::ModelNotFound(_) | DbError::IndexNotFound(_) | DbError::TransactionNotFound(_) => {
+            StatusCode::NOT_FOUND
+        }
+        DbError::IndexExists(_) => StatusCode::CONFLICT,
+        DbError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
