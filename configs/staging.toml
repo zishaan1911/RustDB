@@ -1,0 +1,21 @@
+# Staging settings. Use with: RUSTDB_CONFIG=configs/staging.toml rustdb-server
+# Environment variables (RUSTDB_DATA_DIR, RUSTDB_ADDR, ...) override these values.
+# Create the first key with `rustdb-server create-key admin` or set RUSTDB_BOOTSTRAP_KEY.
+
+# Directory holding the catalog, table files, WAL and API keys.
+data_dir = "/var/lib/rustdb"
+
+# Listen on all interfaces; auth is mandatory off loopback.
+addr = "0.0.0.0:5433"
+
+# Startup fails until an API key exists and every query needs one.
+require_auth = true
+
+# Queries slower than this many milliseconds are logged.
+slow_query_ms = 500
+
+# Most clean pages each table keeps cached in memory (8 KiB each).
+cache_pages = 4096
+
+# Directory of static web UI files to serve.
+ui_dir = "/usr/share/rustdb/ui"

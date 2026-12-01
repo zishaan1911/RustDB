@@ -1,0 +1,17 @@
+# Development settings. Use with: RUSTDB_CONFIG=configs/dev.toml rustdb-server
+# Environment variables (RUSTDB_DATA_DIR, RUSTDB_ADDR, ...) override these values.
+
+# Directory holding the catalog, table files, WAL and API keys.
+data_dir = "./data"
+
+# Listen address. Loopback only, so API keys are optional.
+addr = "127.0.0.1:5433"
+
+# When true, startup fails until an API key exists and every query needs one.
+require_auth = false
+
+# Queries slower than this many milliseconds are logged.
+slow_query_ms = 200
+
+# Most clean pages each table keeps cached in memory (8 KiB each).
+cache_pages = 4096
