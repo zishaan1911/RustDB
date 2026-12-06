@@ -1,0 +1,15 @@
+[package]
+name = "rustdb-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Interactive SQL shell for RustDB"
+
+[[bin]]
+name = "rustdb"
+path = "src/main.rs"
+
+[dependencies]
+rustdb-client = { path = "../rustdb-client" }
+clap = { version = "4", features = ["derive", "env"] }
+rustyline = "14"
+serde_json = "1"
