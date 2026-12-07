@@ -1,0 +1,14 @@
+[package]
+name = "rustdb-backup"
+version = "0.1.0"
+edition = "2021"
+description = "Create, verify and restore RustDB backups"
+
+[dependencies]
+rustdb-server = { path = "../rustdb-server" }
+rustdb-client = { path = "../rustdb-client" }
+clap = { version = "4", features = ["derive", "env"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

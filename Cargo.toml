@@ -1,5 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "rustdb-server"
+    "rustdb-server",
+    "rustdb-client",
+    "rustdb-cli",
+    "rustdb-backup",
 ]
