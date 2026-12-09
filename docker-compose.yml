@@ -1,0 +1,16 @@
+services:
+  rustdb:
+    build: .
+    image: rustdb:latest
+    ports:
+      - "127.0.0.1:5433:5433"
+    environment:
+      RUSTDB_BOOTSTRAP_KEY: "${RUSTDB_BOOTSTRAP_KEY:?set RUSTDB_BOOTSTRAP_KEY in .env (format <id>.<32+ char secret>)}"
+    volumes:
+      - rustdb-data:/var/lib/rustdb
+    restart: unless-stopped
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+
+volumes:
+  rustdb-data:
