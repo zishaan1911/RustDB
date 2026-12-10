@@ -405,7 +405,7 @@ impl Inner {
             Statement::Delete { table, filter } => {
                 guard_system(table)?;
                 let info = self.catalog.get(table)?.clone();
-                let rows = self.scan_rows(&info, filter.as_ref(), snap)?;
+                let rows = self.scan_rows(&info, filter.as_ref(), snap, true)?;
                 for row in &rows {
                     self.log_delete(info.id, row.rid.expect("scan rows carry rids"), snap, wrote)?;
                 }
@@ -684,7 +684,7 @@ impl Inner {
             check_columns(e, &ext)?;
         }
         let models = preds.iter().map(|(m, _)| self.load_model(m, snap)).collect::<DbResult<Vec<_>>>()?;
-        let rows = self.scan_rows(&info, filter, snap)?;
+        let rows = self.scan_rows(&info, filter, snap, true)?;
 
         // Compute and encode every new version before writing anything.
         let mut changes = Vec::with_capacity(rows.len());
@@ -735,7 +735,7 @@ impl Inner {
 
         // Rows with a NULL feature or target are skipped.
         let (mut x, mut y) = (Vec::new(), Vec::new());
-        for row in self.scan_rows(&info, filter, snap)? {
+        for row in self.scan_rows(&info, filter, snap, false)? {
             let feats: Vec<Value> = feat_idx.iter().map(|&i| row.values[i].clone()).collect();
             let Some(f) = inference::to_features(&feats)? else { continue };
             if let Some(t) = target_idx {
@@ -774,7 +774,7 @@ impl Inner {
 
     fn delete_model(&mut self, name: &str, snap: &Snapshot, wrote: &mut bool) -> DbResult<u64> {
         let info = self.catalog.get(MODELS)?.clone();
-        let rows = self.scan_rows(&info, Some(&name_is(name)), snap)?;
+        let rows = self.scan_rows(&info, Some(&name_is(name)), snap, true)?;
         for row in &rows {
             self.log_delete(info.id, row.rid.expect("scan rows carry rids"), snap, wrote)?;
         }
@@ -783,7 +783,7 @@ impl Inner {
 
     fn load_model(&mut self, name: &str, snap: &Snapshot) -> DbResult<Arc<Model>> {
         let info = self.catalog.get(MODELS)?.clone();
-        let rows = self.scan_rows(&info, Some(&name_is(name)), snap)?;
+        let rows = self.scan_rows(&info, Some(&name_is(name)), snap, false)?;
         let row = rows.first().ok_or_else(|| DbError::ModelNotFound(name.to_string()))?;
         match &row.values[7] {
             Value::Text(t) => Ok(Arc::new(serialization::decode(t)?)),
@@ -798,7 +798,7 @@ impl Inner {
             _ => String::new(),
         };
         let bad = |e: serde_json::Error| DbError::Storage(format!("corrupt model metadata: {e}"));
-        self.scan_rows(&info, None, snap)?
+        self.scan_rows(&info, None, snap, false)?
             .into_iter()
             .map(|r| {
                 let v = &r.values;
@@ -822,8 +822,8 @@ impl Inner {
     }
 
     /// Visible rows of one table matching `filter`, via an index when one applies. Rows carry
-    /// rids; every row has passed `check_delete`, so the caller may modify it.
-    fn scan_rows(&mut self, info: &TableInfo, filter: Option<&Expr>, snap: &Snapshot) -> DbResult<Vec<Row>> {
+    /// rids. With `for_write`, every row has passed `check_delete`, so the caller may modify it.
+    fn scan_rows(&mut self, info: &TableInfo, filter: Option<&Expr>, snap: &Snapshot, for_write: bool) -> DbResult<Vec<Row>> {
         let schema = &info.schema;
         if let Some(f) = filter {
             if has_predict(f) {
@@ -841,7 +841,7 @@ impl Inner {
             op = Box::new(Filter::new(op, f.clone(), schema));
         }
         let rows = collect(op)?;
-        for row in &rows {
+        for row in rows.iter().filter(|_| for_write) {
             check_delete(&row.header.expect("scan rows carry headers"), snap, &self.txns)?;
         }
         Ok(rows)
@@ -1531,6 +1531,28 @@ mod tests {
         assert_eq!(db.vacuum().unwrap_err().code(), "BUSY");
         db.commit(t, None).unwrap();
         assert!(db.checkpoint().unwrap());
+    }
+
+    #[test]
+    fn predict_reads_the_old_model_while_another_transaction_retrains_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.execute(
+            "CREATE TABLE p (x FLOAT, y FLOAT); INSERT INTO p VALUES (1.0, 2.0), (2.0, 4.0), (3.0, 6.0);
+             TRAIN MODEL m USING linear_regression FROM p FEATURES (x) TARGET y",
+        )
+        .unwrap();
+        let mut g = db.lock().unwrap();
+        let a = g.txns.begin();
+        let b = g.txns.begin();
+        let (mut wa, mut wb) = (false, false);
+        let retrain = parse("TRAIN MODEL m USING linear_regression FROM p FEATURES (x) TARGET y").unwrap().remove(0);
+        g.run(&retrain, &a, &mut wa).unwrap();
+        // Reads never conflict: b still sees the committed model.
+        let predict = parse("SELECT ROUND(PREDICT(m, 4.0)) FROM p LIMIT 1").unwrap().remove(0);
+        assert_eq!(g.run(&predict, &b, &mut wb).unwrap().rows, vec![vec![Value::Float(8.0)]]);
+        g.finish(&b, wb, true).unwrap();
+        g.finish(&a, wa, true).unwrap();
     }
 
     #[test]
