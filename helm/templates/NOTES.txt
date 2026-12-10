@@ -1,0 +1,18 @@
+RustDB is deployed as {{ include "rustdb.fullname" . }}.
+
+Reach the API from your machine:
+
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "rustdb.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+
+Then use the CLI against http://127.0.0.1:{{ .Values.service.port }}, for example:
+
+  rustdb --help
+
+{{- if not (or .Values.existingSecret .Values.bootstrapKey) }}
+
+WARNING: neither bootstrapKey nor existingSecret is set, so no bootstrap API key was configured.
+{{- else if not .Values.existingSecret }}
+
+WARNING: the bootstrap key was supplied through values and is stored in Helm release history.
+Prefer creating a Secret yourself and setting existingSecret (and existingSecretKey).
+{{- end }}

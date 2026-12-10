@@ -1,0 +1,41 @@
+# Container image.
+image:
+  # Image repository.
+  repository: rustdb
+  # Image tag; defaults to the chart appVersion when empty.
+  tag: ""
+  # Kubernetes imagePullPolicy.
+  pullPolicy: IfNotPresent
+
+# Bootstrap API key, format <id>.<32+ char secret>. When set and existingSecret is
+# empty, the chart creates a Secret from it. Prefer existingSecret in real clusters:
+# values end up in Helm release history.
+bootstrapKey: ""
+
+# Name of an existing Secret holding the bootstrap key. Takes precedence over bootstrapKey.
+existingSecret: ""
+
+# Key inside the Secret that holds the bootstrap key.
+existingSecretKey: bootstrap-key
+
+# Service exposing the HTTP API.
+service:
+  # Service type.
+  type: ClusterIP
+  # Service and container port.
+  port: 5433
+
+# Data volume (volumeClaimTemplates for /var/lib/rustdb).
+persistence:
+  # Requested volume size.
+  size: 10Gi
+  # StorageClass name; empty uses the cluster default.
+  storageClass: ""
+
+# Container resource requests and limits.
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
