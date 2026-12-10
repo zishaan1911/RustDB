@@ -45,3 +45,6 @@ Thumbs.db
 # ----------------------------
 flamegraph.svg
 perf.data*
+# Web console build
+frontend/node_modules/
+frontend/dist/
