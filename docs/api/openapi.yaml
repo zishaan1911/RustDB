@@ -1,0 +1,735 @@
+openapi: 3.0.3
+info:
+  title: RustDB HTTP API
+  version: "0.1"
+  description: |
+    HTTP API of rustdb-server (axum 0.6). Routes are defined in
+    rustdb-server/src/api/routes.rs.
+
+    Default base URL: http://127.0.0.1:5433.
+
+    Authentication: when the server has API keys (or RUSTDB_REQUIRE_AUTH is set),
+    every route except GET /health and the static web UI files needs
+    `Authorization: Bearer <key_id>.<secret>`. When the server runs without keys
+    (loopback only), no route checks credentials.
+
+    Roles: read_only may run SELECT statements only; read_write may run all SQL;
+    admin may also call /admin/* and run VACUUM. Role names in the key file are
+    Admin, ReadWrite and ReadOnly; the `create-key` command takes admin,
+    read-write and read-only.
+
+    Every response carries X-Request-Id. Request bodies are limited to 1 MiB.
+    There is no TLS: terminate it at a reverse proxy.
+servers:
+  - url: http://127.0.0.1:5433
+    description: Default listen address
+tags:
+  - name: health
+  - name: query
+  - name: transactions
+  - name: schema
+  - name: observability
+  - name: admin
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get:
+      tags: [health]
+      summary: Liveness check
+      description: Never requires authentication.
+      operationId: health
+      security: []
+      responses:
+        "200":
+          description: Server is up.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+  /query:
+    post:
+      tags: [query]
+      summary: Run one or more SQL statements
+      description: |
+        The body is raw SQL text; statements are separated by `;`. The response
+        has one result per statement. With the X-Transaction-Id header the
+        statements run inside that explicit transaction, which must have been
+        started by the same API key. A statement that fails inside an explicit
+        transaction rolls the transaction back and removes it (later use gives
+        404 TRANSACTION_NOT_FOUND).
+
+        Role rules: a read_only key may only run SELECT (any other statement
+        gives 403 FORBIDDEN); VACUUM needs an admin key. If the text does not
+        parse, the role check is skipped and execution reports SYNTAX_ERROR.
+      operationId: query
+      parameters:
+        - $ref: "#/components/parameters/XTransactionId"
+        - $ref: "#/components/parameters/XRequestIdHeader"
+      requestBody:
+        required: true
+        content:
+          text/plain:
+            schema:
+              type: string
+              maxLength: 1048576
+              example: "SELECT id, name FROM users WHERE id > 10;"
+      responses:
+        "200":
+          description: One result per statement.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueryResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+        "503":
+          $ref: "#/components/responses/Busy"
+  /transactions:
+    post:
+      tags: [transactions]
+      summary: Begin an explicit transaction
+      description: |
+        Needs at least the read permission, so every role may call it. The
+        transaction is owned by the calling key id. An explicit transaction idle
+        for 5 minutes is rolled back by the server.
+      operationId: beginTransaction
+      parameters:
+        - $ref: "#/components/parameters/XRequestIdHeader"
+      responses:
+        "201":
+          description: Transaction started.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BeginResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /transactions/{id}/commit:
+    post:
+      tags: [transactions]
+      summary: Commit an explicit transaction
+      description: |
+        Only the key that began the transaction can commit it; any other key
+        gets 404 TRANSACTION_NOT_FOUND. A non-numeric id gives 400 SYNTAX_ERROR.
+      operationId: commitTransaction
+      parameters:
+        - $ref: "#/components/parameters/TransactionIdPath"
+        - $ref: "#/components/parameters/XRequestIdHeader"
+      responses:
+        "200":
+          description: Committed.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /transactions/{id}/rollback:
+    post:
+      tags: [transactions]
+      summary: Roll back an explicit transaction
+      description: Same ownership rule as commit.
+      operationId: rollbackTransaction
+      parameters:
+        - $ref: "#/components/parameters/TransactionIdPath"
+        - $ref: "#/components/parameters/XRequestIdHeader"
+      responses:
+        "200":
+          description: Rolled back.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RollbackResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /tables:
+    get:
+      tags: [schema]
+      summary: List user tables
+      description: System tables (names starting with `__`) are hidden.
+      operationId: listTables
+      parameters:
+        - $ref: "#/components/parameters/XRequestIdHeader"
+      responses:
+        "200":
+          description: Tables sorted by name.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TablesResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /models:
+    get:
+      tags: [schema]
+      summary: List trained models
+      description: Models are rows of the `__models` system table.
+      operationId: listModels
+      parameters:
+        - $ref: "#/components/parameters/XRequestIdHeader"
+      responses:
+        "200":
+          description: Trained models.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelsResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /metrics:
+    get:
+      tags: [observability]
+      summary: Prometheus metrics
+      description: |
+        Needs a valid key (any role) when auth is on; /metrics is not exempt
+        like /health.
+      operationId: metrics
+      parameters:
+        - $ref: "#/components/parameters/XRequestIdHeader"
+      responses:
+        "200":
+          description: Metrics in Prometheus text format.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            text/plain; version=0.0.4:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /admin/checkpoint:
+    post:
+      tags: [admin]
+      summary: Run a checkpoint
+      description: |
+        Admin role. A checkpoint only happens while no transaction is active;
+        otherwise `checkpointed` is false.
+      operationId: adminCheckpoint
+      parameters:
+        - $ref: "#/components/parameters/XRequestIdHeader"
+      responses:
+        "200":
+          description: Result of the attempt.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckpointResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /admin/vacuum:
+    post:
+      tags: [admin]
+      summary: Remove dead row versions
+      description: Admin role. Fails with 503 BUSY while transactions are active.
+      operationId: adminVacuum
+      parameters:
+        - $ref: "#/components/parameters/XRequestIdHeader"
+      responses:
+        "200":
+          description: Number of removed row versions.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VacuumResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+        "503":
+          $ref: "#/components/responses/Busy"
+  /admin/backup:
+    post:
+      tags: [admin]
+      summary: Write a consistent copy of the data directory
+      description: |
+        Admin role. The server syncs the WAL, flushes dirty pages and copies
+        catalog.json, wal.log and the table files into
+        `<data_dir>/backups/<unix-seconds>/`. The path in the response is a
+        path on the server's file system. api_keys.json and audit.log are not
+        copied.
+      operationId: adminBackup
+      parameters:
+        - $ref: "#/components/parameters/XRequestIdHeader"
+      responses:
+        "200":
+          description: Where the backup was written.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackupResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/ServerError"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        `Authorization: Bearer <key_id>.<secret>`. The key id and the secret
+        are joined by the first `.`. Create keys with
+        `rustdb-server create-key <admin|read-write|read-only>`; a key added
+        while the server runs only takes effect after a restart.
+  parameters:
+    XTransactionId:
+      name: X-Transaction-Id
+      in: header
+      required: false
+      description: Run the statements inside this explicit transaction (id from POST /transactions).
+      schema:
+        type: integer
+        format: int64
+        minimum: 0
+    XRequestIdHeader:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: |
+        Echoed back on the response if it is 1 to 128 visible ASCII characters;
+        otherwise the server generates a UUID.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+    TransactionIdPath:
+      name: id
+      in: path
+      required: true
+      description: Transaction id returned by POST /transactions.
+      schema:
+        type: integer
+        format: int64
+        minimum: 0
+  headers:
+    XRequestId:
+      description: Request id, echoed from the request or generated.
+      schema:
+        type: string
+  responses:
+    BadRequest:
+      description: |
+        SYNTAX_ERROR, UNSUPPORTED, COLUMN_NOT_FOUND, TYPE_MISMATCH,
+        ROW_TOO_LARGE or TRAINING_ERROR.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: UNAUTHORIZED. Missing, malformed or invalid key, or a revoked key.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Forbidden:
+      description: FORBIDDEN. The key's role is not allowed to do this.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: |
+        TABLE_NOT_FOUND, MODEL_NOT_FOUND, INDEX_NOT_FOUND,
+        TRANSACTION_NOT_FOUND, or NOT_FOUND for an unknown route.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Conflict:
+      description: TABLE_EXISTS, INDEX_EXISTS or WRITE_CONFLICT.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    PayloadTooLarge:
+      description: |
+        Body over the 1 MiB limit. This response comes from axum's body limit
+        layer and is not a JSON error body in the format above.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+    RateLimited:
+      description: RATE_LIMITED. The key's token bucket is empty (100 tokens, 10 refilled per second).
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ServerError:
+      description: STORAGE_ERROR or INTERNAL_ERROR.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Busy:
+      description: BUSY. Transactions are active and the operation needs none.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/XRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              $ref: "#/components/schemas/ErrorCode"
+            message:
+              type: string
+              description: Human-readable text; not stable.
+      example:
+        error:
+          code: TABLE_NOT_FOUND
+          message: "table not found: t"
+    ErrorCode:
+      type: string
+      description: |
+        Stable machine-readable code (rustdb-server/src/error.rs) and its HTTP
+        status (rustdb-server/src/api/dto/error.rs):
+
+        | code | status |
+        |---|---|
+        | SYNTAX_ERROR | 400 |
+        | UNSUPPORTED | 400 |
+        | COLUMN_NOT_FOUND | 400 |
+        | TYPE_MISMATCH | 400 |
+        | ROW_TOO_LARGE | 400 |
+        | TRAINING_ERROR | 400 |
+        | UNAUTHORIZED | 401 |
+        | FORBIDDEN | 403 |
+        | TABLE_NOT_FOUND | 404 |
+        | MODEL_NOT_FOUND | 404 |
+        | INDEX_NOT_FOUND | 404 |
+        | TRANSACTION_NOT_FOUND | 404 |
+        | NOT_FOUND | 404 (unknown route, produced by the router) |
+        | TABLE_EXISTS | 409 |
+        | INDEX_EXISTS | 409 |
+        | WRITE_CONFLICT | 409 |
+        | RATE_LIMITED | 429 |
+        | STORAGE_ERROR | 500 |
+        | INTERNAL_ERROR | 500 |
+        | BUSY | 503 |
+      enum:
+        - SYNTAX_ERROR
+        - UNSUPPORTED
+        - COLUMN_NOT_FOUND
+        - TYPE_MISMATCH
+        - ROW_TOO_LARGE
+        - TRAINING_ERROR
+        - UNAUTHORIZED
+        - FORBIDDEN
+        - TABLE_NOT_FOUND
+        - MODEL_NOT_FOUND
+        - INDEX_NOT_FOUND
+        - TRANSACTION_NOT_FOUND
+        - NOT_FOUND
+        - TABLE_EXISTS
+        - INDEX_EXISTS
+        - WRITE_CONFLICT
+        - RATE_LIMITED
+        - STORAGE_ERROR
+        - INTERNAL_ERROR
+        - BUSY
+    HealthResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+    QueryResponse:
+      type: object
+      required: [results]
+      properties:
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/QueryResult"
+    QueryResult:
+      type: object
+      required: [columns, rows, rows_affected]
+      properties:
+        columns:
+          type: array
+          items:
+            type: string
+        rows:
+          type: array
+          items:
+            type: array
+            items:
+              $ref: "#/components/schemas/Value"
+        rows_affected:
+          type: integer
+          format: int64
+          minimum: 0
+    Value:
+      description: A SQL value. INT is a JSON integer, FLOAT a JSON number, TEXT a string, BOOL a boolean, NULL is null.
+      nullable: true
+      oneOf:
+        - type: integer
+        - type: number
+        - type: string
+        - type: boolean
+    BeginResponse:
+      type: object
+      required: [transaction_id]
+      properties:
+        transaction_id:
+          type: integer
+          format: int64
+          minimum: 0
+    CommitResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [committed]
+    RollbackResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [rolled_back]
+    TablesResponse:
+      type: object
+      required: [tables]
+      properties:
+        tables:
+          type: array
+          items:
+            $ref: "#/components/schemas/TableInfo"
+    TableInfo:
+      type: object
+      required: [name, columns, indexes]
+      properties:
+        name:
+          type: string
+        columns:
+          type: array
+          items:
+            $ref: "#/components/schemas/ColumnInfo"
+        indexes:
+          type: array
+          items:
+            $ref: "#/components/schemas/IndexInfo"
+    ColumnInfo:
+      type: object
+      required: [name, data_type, nullable]
+      properties:
+        name:
+          type: string
+        data_type:
+          type: string
+          enum: [Int, Float, Text, Bool]
+        nullable:
+          type: boolean
+    IndexInfo:
+      type: object
+      required: [name, column]
+      properties:
+        name:
+          type: string
+        column:
+          type: string
+    ModelsResponse:
+      type: object
+      required: [models]
+      properties:
+        models:
+          type: array
+          items:
+            $ref: "#/components/schemas/ModelInfo"
+    ModelInfo:
+      type: object
+      required: [name, algorithm, table, features, rows]
+      properties:
+        name:
+          type: string
+        algorithm:
+          type: string
+          description: For example linear_regression, logistic_regression, kmeans or decision_tree.
+        table:
+          type: string
+        features:
+          type: array
+          items:
+            type: string
+        target:
+          type: string
+          nullable: true
+        rows:
+          type: integer
+          format: int64
+          description: Number of training rows.
+        metrics:
+          type: object
+          additionalProperties:
+            type: number
+          example:
+            r2: 0.9
+    CheckpointResponse:
+      type: object
+      required: [checkpointed]
+      properties:
+        checkpointed:
+          type: boolean
+          description: False when transactions were active and no checkpoint was taken.
+    VacuumResponse:
+      type: object
+      required: [removed]
+      properties:
+        removed:
+          type: integer
+          format: int64
+          minimum: 0
+    BackupResponse:
+      type: object
+      required: [path, files, bytes]
+      properties:
+        path:
+          type: string
+          description: Directory on the server's file system.
+        files:
+          type: integer
+          format: int64
+          minimum: 0
+        bytes:
+          type: integer
+          format: int64
+          minimum: 0
