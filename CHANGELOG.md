@@ -47,3 +47,25 @@ _New feature_
 _Bug Fixed_
 
 - The audit log was written to `audit.log` in whatever directory the process started from; it now lives in the data directory and is only opened when auth is on.
+
+_New feature_
+
+- SQL: INNER/LEFT/CROSS JOIN (hash join for equi-joins, nested loop otherwise), HAVING, DISTINCT, AVG, a FLOAT type, IN, BETWEEN, LIKE, CAST, `||`, and ABS/ROUND/LOWER/UPPER/LENGTH/COALESCE (rustdb-server/src/sql/, rustdb-server/src/executor/).
+- DROP TABLE, CREATE/DROP INDEX: in-memory ordered indexes, rebuilt at startup and used for `=`, range and BETWEEN filters on literals (rustdb-server/src/index/, rustdb-server/src/executor/operators/index_scan.rs).
+- Machine learning in SQL: TRAIN MODEL / PREDICT() / DROP MODEL with linear and logistic regression, decision trees and k-means; models persist in the `__models` system table (rustdb-server/src/ml/).
+- VACUUM reclaims dead and rolled-back rows and reuses free pages; automatic checkpoints vacuum first, which also bounds the aborted-transaction set (rustdb-server/src/storage/heap/heap_file.rs, rustdb-server/src/executor/engine.rs).
+- Explicit multi-request transactions over HTTP, owned by the API key that began them, with an idle timeout. Also new: GET /tables, GET /models, GET /metrics (Prometheus) and POST /admin/{checkpoint,vacuum,backup}; X-Request-Id on every response (rustdb-server/src/api/).
+- Server config file (RUSTDB_CONFIG, configs/*.toml), bootstrap admin key from RUSTDB_BOOTSTRAP_KEY, slow-query log, bounded page cache, graceful shutdown with a final checkpoint, `--version` (rustdb-server/src/config.rs, rustdb-server/src/main.rs).
+- Rust client library, `rustdb` interactive CLI (REPL, meta-commands, table/CSV/JSON output) and `rustdb-backup` (create, verify, restore) (rustdb-client/, rustdb-cli/, rustdb-backup/).
+- Web console served by the server (frontend/), Docker image, docker-compose and Helm chart (Dockerfile, docker-compose.yml, helm/).
+- Architecture docs, ADRs, OpenAPI spec and threat model (docs/).
+
+_Bug Fixed_
+
+- SELECT did not report an unknown column in the select list or ORDER BY when the table was empty.
+- A read-write key could run VACUUM through /query although /admin/vacuum needs an admin key.
+- PREDICT, model listing and training-data scans failed with WRITE_CONFLICT while another transaction was retraining or changing the rows they read; reads no longer conflict.
+
+_Removed_
+
+- 159 empty placeholder source files from the original scaffold (unbuilt logical/physical planner, optimizer, B+tree/hash index, TLS, encryption, S3 and WAL-shipping stubs) and the empty configs/logging.toml.
